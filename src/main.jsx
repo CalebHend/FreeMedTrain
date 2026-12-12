@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { supabase } from "./lib/supabase";
 
@@ -113,11 +113,163 @@ function downloadJSON(filename, data) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+
+// These helpers are independent of Supabase: exam tools run entirely in the browser.
+function renderMarkedStem(text, intervals = []) {
+  if (!Array.isArray(intervals) || !intervals.length) return text;
+  const valid = intervals.filter((r) => r && Number.isInteger(r.start) && Number.isInteger(r.end))
+    .map((r) => ({ start: Math.max(0, Math.min(text.length, r.start)), end: Math.max(0, Math.min(text.length, r.end)) }))
+    .filter((r) => r.end > r.start);
+  if (!valid.length) return text;
+  const boundaries = [...new Set([0, text.length, ...valid.flatMap((r) => [r.start, r.end])])].sort((a, b) => a - b);
+  return boundaries.slice(0, -1).map((start, i) => {
+    const end = boundaries[i + 1];
+    const chunk = text.slice(start, end);
+    return valid.some((r) => r.start < end && r.end > start)
+      ? <mark key={start} className="examMarked">{chunk}</mark>
+      : <React.Fragment key={start}>{chunk}</React.Fragment>;
+  });
+}
+function calculatorReducer(previous, key) {
+  const reset = { display: "0", stored: null, op: null, fresh: true };
+  if (key === "C") return reset;
+  const current = previous.display === "Error" ? reset : previous;
+  if (/^[0-9]$/.test(key)) return {
+    ...current,
+    display: current.fresh ? key : (current.display === "0" ? key : (current.display + key).slice(0, 18)),
+    fresh: false
+  };
+  if (key === ".") return {
+    ...current,
+    display: current.fresh ? "0." : (current.display.includes(".") ? current.display : current.display + "."),
+    fresh: false
+  };
+  if (key === "±") return { ...current, display: String(-Number(current.display)) };
+  const runOperation = (a, b, op) => {
+    switch (op) {
+      case "+": return a + b;
+      case "−": return a - b;
+      case "×": return a * b;
+      case "÷": return b === 0 ? NaN : a / b;
+      default: return b;
+    }
+  };
+  if (["+", "−", "×", "÷"].includes(key)) {
+    const result = current.op && !current.fresh
+      ? runOperation(current.stored, Number(current.display), current.op)
+      : Number(current.display);
+    if (!Number.isFinite(result)) return { ...reset, display: "Error" };
+    return { display: String(Number(result.toPrecision(12))), stored: result, op: key, fresh: true };
+  }
+  if (key === "=" && current.op && current.stored !== null) {
+    const result = runOperation(current.stored, Number(current.display), current.op);
+    return Number.isFinite(result)
+      ? { display: String(Number(result.toPrecision(12))), stored: null, op: null, fresh: true }
+      : { ...reset, display: "Error" };
+  }
+  return current;
+}
+
 const CSS = `
 :root{font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;color:#18243a;background:#f4f6fa;font-synthesis:none}
 *{box-sizing:border-box}body{margin:0}button,input,select,textarea{font:inherit}button{cursor:pointer}button:disabled{opacity:.48;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid #8faaff;outline-offset:2px}
 .shell{max-width:1200px;margin:auto;padding:20px 22px 58px}.top{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:24px}.brand{display:flex;align-items:center;gap:10px;font-weight:850;font-size:19px;letter-spacing:-.03em;color:#172b64}.brandIcon{width:42px;height:42px;border-radius:13px;background:linear-gradient(135deg,#375bc6,#8c6ed0);display:grid;place-items:center;font-size:24px;color:white}.nav{display:flex;gap:5px;flex-wrap:wrap}.nav button{background:transparent;border:0;border-radius:10px;padding:10px 12px;font-size:13px;color:#5a6982;font-weight:700}.nav button.active,.nav button:hover{background:#e4eafb;color:#2548a5}.userChip{background:#e9edff;color:#28459b;border-radius:40px;padding:8px 12px;font-size:12px;font-weight:750;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .panel{background:#fff;border:1px solid #dfe6ef;box-shadow:0 8px 32px rgba(29,47,86,.055);border-radius:17px;padding:22px}.hero{background:linear-gradient(115deg,#172b64,#365ac7 70%,#6279d0);color:#fff;border:0;padding:30px 33px}.hero h1{font-size:clamp(28px,4vw,39px);letter-spacing:-.035em;line-height:1.12;margin:0 0 12px}.hero p{max-width:720px;color:#e0e7ff;margin:0;font-size:14px}.eyebrow{text-transform:uppercase;font-weight:850;letter-spacing:.12em;font-size:11px;color:#6c82b5;margin-bottom:10px}.hero .eyebrow{color:#d7e3ff}.sectionTitle{font-size:20px;margin:28px 0 14px;letter-spacing:-.02em}.muted{color:#67748a}.small{font-size:12px}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:13px}.grid4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:13px}.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px}.stack{display:grid;gap:12px}.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.spread{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}.btn{background:#335ccf;color:white;border:0;border-radius:10px;padding:11px 15px;font-weight:750;font-size:13px}.btn:hover:not(:disabled){background:#2647a6}.btn.alt{background:#eff2ff;color:#294ba7}.btn.alt:hover{background:#e2e8ff}.btn.danger{background:#fff0f0;color:#b53c48}.btn.sm{padding:7px 10px;font-size:12px}.btn.full{width:100%}.chip{display:inline-block;border-radius:7px;padding:4px 9px;background:#eef2ff;color:#28469b;font-size:11px;font-weight:800}.chip.green{background:#ddf4ea;color:#126044}.chip.grey{background:#edf0f5;color:#53647a}.stat{padding:17px}.stat .num{font-size:28px;font-weight:850;letter-spacing:-.04em}.stat .label{font-size:12px;color:#67748a}.cardTitle{font-size:18px;margin:0 0 7px}.cardText{color:#67748a;font-size:13px;margin:0;line-height:1.55}.field{display:flex;flex-direction:column;gap:6px;font-size:13px;font-weight:750;color:#445372}.field input,.field select,.field textarea,.search{padding:11px 12px;color:#18243a;background:#fff;border:1px solid #cdd7e7;border-radius:9px;min-width:0;width:100%;font-size:14px}.field textarea{min-height:85px;resize:vertical}.notice{background:#f1f5ff;border-left:4px solid #5978d6;padding:12px 14px;border-radius:7px;font-size:13px;color:#344b82}.error{background:#fff0f0;border-left:4px solid #bf5d64;padding:12px 14px;border-radius:7px;font-size:13px;color:#8c2b38}.success{background:#e7f7ee;border-left:4px solid #329470;padding:12px 14px;border-radius:7px;font-size:13px;color:#126044}.footer{font-size:12px;color:#78869b;padding-top:30px}.progress{background:#e8edf5;height:9px;border-radius:40px;overflow:hidden}.progress span{display:block;background:#4268d0;height:100%;border-radius:40px}.examLayout{display:grid;grid-template-columns:minmax(0,1fr) 260px;align-items:start;gap:15px}.questionText{font-size:18px;font-weight:650;line-height:1.6;margin:16px 0 22px}.choices{display:grid;gap:9px}.choice{display:flex;gap:10px;align-items:flex-start;width:100%;background:#fff;border:1px solid #dce2ed;border-radius:11px;padding:13px;text-align:left;color:#1c2a40}.choice:hover:not(:disabled){border-color:#7594d9;background:#f8faff}.choice.selected{border:2px solid #4266d1;padding:12px;background:#f0f4ff}.choice.correct{background:#e6f7ee;border-color:#389d77}.choice.wrong{background:#fff0f0;border-color:#c36a74}.letter{background:#edf1f8;min-width:27px;height:27px;border-radius:7px;display:grid;place-items:center;font-size:12px;font-weight:900}.crossed{text-decoration:line-through;opacity:.48}.xbtn{margin-left:auto;border:1px solid #d9dfeb;background:#fff;border-radius:7px;color:#6e7d92;font-size:11px;padding:4px 7px}.questionNav{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px}.questionNav button{background:#fff;border:1px solid #dfe6ef;border-radius:7px;padding:8px 0;font-size:12px;font-weight:750}.questionNav button.active{background:#335ccf;color:#fff}.questionNav button.answered:not(.active){background:#e5f6ec;border-color:#a2d8b8}.questionNav button.flagged{box-shadow:inset 0 0 0 2px #d6ac44}.table{width:100%;border-collapse:collapse;font-size:13px}.table th,.table td{text-align:left;padding:10px;border-bottom:1px solid #e7ecf3}.table th{font-size:11px;color:#718097;text-transform:uppercase}.listItem{display:flex;justify-content:space-between;gap:15px;align-items:flex-start;padding:14px 0;border-bottom:1px solid #e7ecf3}.listItem:last-child{border:0}.listItem p{margin:5px 0;font-size:13px}.tagRow{display:flex;flex-wrap:wrap;gap:6px}.bigScore{font-size:62px;color:#2d9376;font-weight:900;letter-spacing:-.06em;line-height:1.15}.meterRow{display:grid;grid-template-columns:125px 1fr 55px;gap:12px;align-items:center;font-size:12px;margin:12px 0}.authCard{max-width:500px;margin:20px auto}.navBar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}.footNote{padding:9px 0;font-size:12px;color:#67748a}.divider{border:0;border-top:1px solid #e6eaf1;margin:18px 0}
+
+/* Focused FreeMedTrain exam workspace: familiar testing-app layout, original visual identity. */
+.examShell{max-width:none;padding:0;min-height:100vh;background:#eef2f8}
+.examMain{display:block}
+.examScreen{min-height:100vh;background:#eef2f8;color:#192941}
+.examHeader{display:flex;gap:18px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:#1c3160;color:#fff;padding:13px clamp(16px,3vw,36px);border-bottom:3px solid #4269bc}
+.examIdentity{display:flex;gap:13px;align-items:center;min-width:0}
+.examIcon{width:39px;height:39px;border-radius:10px;background:#365bb5;display:grid;place-items:center;font-size:21px;font-weight:900}
+.examBrand{font-size:15px;font-weight:850;letter-spacing:.01em}
+.examSubtitle{font-size:11px;color:#cbd8f4;margin-top:2px;max-width:460px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.examHeaderActions{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.examClock{min-width:126px;text-align:center;border:1px solid rgba(255,255,255,.23);background:rgba(255,255,255,.085);border-radius:9px;padding:7px 12px}
+.examClock span{display:block;font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:#cbd8f4;font-weight:800}
+.examClock strong{display:block;font-size:20px;line-height:1.25;letter-spacing:.03em;font-variant-numeric:tabular-nums}
+.examClock.urgent{background:#743149;border-color:#ffadad}
+.examAction{border:1px solid rgba(255,255,255,.4);background:rgba(255,255,255,.09);color:#fff;padding:10px 13px;border-radius:8px;font-size:12px;font-weight:750}
+.examAction:hover{background:rgba(255,255,255,.2)}
+.examAction.primary{background:#d7e6ff;color:#1d3b7a;border-color:#d7e6ff}
+.examProgress{height:5px;background:#dce4f2}
+.examProgress span{height:100%;display:block;background:#3269d4;transition:width .2s}
+.examWork{display:grid;grid-template-columns:224px minmax(0,1fr) 265px;gap:0;max-width:1740px;margin:0 auto;min-height:calc(100vh - 124px);align-items:stretch}
+.examWork.noTools{grid-template-columns:224px minmax(0,1fr)}
+.examNavigator{background:#f8faff;border-right:1px solid #dae2ee;padding:20px 15px;min-width:0}
+.examNavigatorTitle{display:flex;justify-content:space-between;align-items:center;gap:5px;font-size:12px;font-weight:850;letter-spacing:.05em;text-transform:uppercase;color:#51617e;margin-bottom:13px}
+.examNavSelect{width:100%;padding:9px 10px;border:1px solid #ccd8e9;background:#fff;border-radius:8px;color:#203458;margin-bottom:15px;font-size:12px}
+.examNavGrid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}
+.examNavNumber{position:relative;height:35px;min-width:0;background:white;border:1px solid #cbd6e8;border-radius:7px;font-size:12px;font-weight:750;color:#294266}
+.examNavNumber.answered{background:#e5f2ee;border-color:#86bea7;color:#16694b}
+.examNavNumber.active{background:#244eaf;border-color:#244eaf;color:white;box-shadow:0 0 0 3px #dce7ff}
+.examNavNumber.flagged:after{content:"";position:absolute;top:-3px;right:-3px;width:9px;height:9px;background:#e7a53e;border:2px solid #fff;border-radius:50%}
+.examNavNumber:hover{border-color:#4475cc}
+.examLegend{display:grid;gap:8px;margin-top:20px;padding-top:15px;border-top:1px solid #e1e7f2;font-size:12px;color:#53637b}
+.examLegendLine{display:flex;justify-content:space-between;align-items:center;gap:9px}
+.examLegendLabel{display:flex;align-items:center;gap:7px}
+.examDot{display:inline-block;width:10px;height:10px;border-radius:3px;background:#e1e6f0;border:1px solid #cad4e7}
+.examDot.answered{background:#82c3a8;border-color:#78bb9d}
+.examDot.flagged{background:#edb554;border-color:#e5a13b}
+.examQuestionPane{background:#fff;min-width:0;display:flex;flex-direction:column}
+.examQuestionBody{padding:clamp(20px,3vw,45px);flex:1;max-width:1100px;width:100%;margin:0 auto}
+.examQuestionMeta{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-bottom:1px solid #e5eaf3;padding-bottom:18px;margin-bottom:25px}
+.examQuestionLabel{font-size:13px;font-weight:850;color:#2e529c;letter-spacing:.04em;text-transform:uppercase}
+.examTopicLabel{font-size:12px;color:#6a7890;margin-top:4px}
+.examFlagButton{border:1px solid #d6e0ed;background:#fff;border-radius:8px;color:#485b79;padding:9px 13px;font-weight:750;font-size:12px}
+.examFlagButton.on{background:#fff5de;border-color:#efcb7a;color:#9a6612}
+.examStem{font-weight:550;line-height:1.72;white-space:pre-wrap;margin:0 0 27px;letter-spacing:-.006em;user-select:text;cursor:text}
+.examMarked{background:#ffe881;border-radius:3px;box-decoration-break:clone;-webkit-box-decoration-break:clone}
+.examAnswerHeading{font-size:10px;letter-spacing:.11em;text-transform:uppercase;color:#8390a5;font-weight:850;margin-bottom:13px}
+.examChoiceList{display:grid;gap:10px}
+.examChoiceRow{display:flex;align-items:flex-start;gap:9px;background:#fff;border:1.5px solid #dbe3ef;border-radius:11px;padding:12px 13px;transition:background .15s,border-color .15s;color:#243651}
+.examChoiceRow:hover{border-color:#9fb9e7;background:#f8fbff}
+.examChoiceRow.selected{border-color:#3664bc;background:#edf3ff;box-shadow:0 0 0 1px #3664bc inset}
+.examChoiceRow.correct{border-color:#32977b;background:#e7f8f0}
+.examChoiceRow.wrong{border-color:#c5697b;background:#fff0f2}
+.examChoiceButton{flex:1;display:flex;align-items:flex-start;gap:14px;background:transparent;border:0;padding:0;min-width:0;text-align:left;color:inherit;line-height:1.55}
+.examChoiceButton:disabled{cursor:default}
+.examRadio{flex:0 0 23px;width:23px;height:23px;border:2px solid #a1afc4;border-radius:50%;display:grid;place-items:center;margin-top:1px;background:#fff;color:#fff;font-size:12px;font-weight:900}
+.examChoiceRow.selected .examRadio{border-color:#315fbd;background:#315fbd;color:white}
+.examChoiceRow.correct .examRadio{border-color:#198764;background:#198764;color:white}
+.examChoiceText{font-size:inherit;flex:1;overflow-wrap:anywhere}
+.examStrike{border:1px solid #d7dfeb;border-radius:6px;background:#f8fafe;color:#607086;font-size:13px;font-weight:850;min-width:29px;height:27px}
+.examStrike[aria-pressed="true"]{background:#e7eaf0;color:#3c4b62}
+.examFeedback{margin-top:24px;border-radius:9px;padding:16px 18px;font-size:14px;line-height:1.6}
+.examFeedback.success{background:#e7f6ee}
+.examFeedback.error{background:#fff0f0}
+.examBottomBar{position:sticky;bottom:0;z-index:5;background:#fff;border-top:1px solid #dfe5ef;display:flex;align-items:center;justify-content:space-between;gap:9px;flex-wrap:wrap;padding:13px clamp(20px,3vw,45px);box-shadow:0 -5px 18px rgba(32,53,90,.055)}
+.examBottomCount{color:#62718a;font-size:12px;font-weight:750}
+.examBottomButtons{display:flex;gap:9px;flex-wrap:wrap}
+.examBtn{border:1px solid #c7d4e9;border-radius:8px;background:#fff;color:#2e5198;padding:11px 16px;font-size:13px;font-weight:800}
+.examBtn:hover:not(:disabled){background:#edf3ff}
+.examBtn.primary{background:#2f5ec0;color:white;border-color:#2f5ec0}
+.examBtn.primary:hover:not(:disabled){background:#254ca0}
+.examBtn:disabled{opacity:.4;cursor:default}
+.examTools{background:#fafbfd;border-left:1px solid #dae2ee;min-width:0;padding:20px 16px}
+.examToolTitle{font-size:13px;font-weight:850;color:#435777;margin-bottom:12px}
+.examToolTabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;margin-bottom:18px;background:#e9effa;border-radius:9px;padding:4px}
+.examToolTabs button{border:0;border-radius:6px;background:transparent;padding:9px 3px;font-size:11px;color:#617492;font-weight:800}
+.examToolTabs button.active{background:#fff;color:#204c9f;box-shadow:0 1px 4px rgba(24,50,94,.13)}
+.examToolSection{padding:16px 0;border-top:1px solid #e1e7f0}
+.examToolSection:first-child{padding-top:0;border-top:0}
+.examToolLabel{font-size:10px;letter-spacing:.1em;font-weight:900;text-transform:uppercase;color:#8190a5;margin-bottom:10px}
+.examToolHelp{font-size:12px;line-height:1.55;color:#6b7890;margin:9px 0}
+.examToolRow{display:flex;gap:8px;flex-wrap:wrap}
+.examToolButton{flex:1;border:1px solid #cbd7e8;border-radius:8px;background:#fff;color:#315494;padding:9px 10px;font-size:12px;font-weight:750;min-width:0}
+.examToolButton:hover:not(:disabled){background:#edf3ff}
+.examNote{width:100%;min-height:230px;background:#fff;border:1px solid #cbd7e7;border-radius:9px;padding:12px;font-size:13px;resize:vertical;line-height:1.5}
+.examCalcDisplay{background:#1e304d;color:#fff;border-radius:9px;padding:15px;text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;min-height:61px;font-size:23px}
+.examCalcGrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;margin-top:10px}
+.examCalcKey{border:1px solid #cdd6e4;border-radius:7px;background:white;padding:12px 0;font-size:14px;font-weight:700;color:#24416f}
+.examCalcKey.op{background:#eaf0fb;color:#294fa5}
+.examCalcKey.equals{background:#2f5ec0;color:#fff;border-color:#2f5ec0}
+.examToolsHidden{display:none}
+@media(max-width:1190px){.examWork,.examWork.noTools{grid-template-columns:215px minmax(0,1fr)}.examTools{grid-column:2;border-top:1px solid #dce5f0;border-left:0}}
+@media(max-width:760px){.examHeader{padding:12px}.examWork{display:flex;flex-direction:column}.examNavigator{order:2;border-right:0;border-top:1px solid #dae2ee}.examQuestionPane{order:1}.examTools{order:3}.examNavGrid{grid-template-columns:repeat(8,minmax(0,1fr))}.examClock{min-width:106px}.examClock strong{font-size:18px}.examQuestionBody{padding:20px 16px}.examBottomBar{padding:12px 16px}.examHeaderActions{width:100%;justify-content:space-between}}
+@media(max-width:430px){.examNavGrid{grid-template-columns:repeat(6,minmax(0,1fr))}.examBottomButtons{width:100%}.examBottomButtons .examBtn{flex:1;padding:10px 7px}.examBottomCount{width:100%}}
+
 @media(max-width:930px){.grid4{grid-template-columns:repeat(2,1fr)}.grid{grid-template-columns:repeat(2,1fr)}.examLayout{grid-template-columns:1fr}}
 @media(max-width:630px){.shell{padding:14px 12px 40px}.top{align-items:flex-start}.brand{font-size:17px}.nav{width:100%}.nav button{padding:8px}.hero{padding:23px}.panel{padding:17px}.grid,.grid2{grid-template-columns:1fr}.grid4{grid-template-columns:repeat(2,minmax(0,1fr))}.questionText{font-size:16px}.questionNav{grid-template-columns:repeat(8,minmax(0,1fr))}.meterRow{grid-template-columns:90px 1fr 42px}.bigScore{font-size:50px}}
 `;
@@ -156,6 +308,15 @@ function App() {
   const [batchRefresh, setBatchRefresh] = useState(0);
   const [batchLoadWarning, setBatchLoadWarning] = useState("");
   const [retryBatch, setRetryBatch] = useState(null);
+  // Exam-only interface settings; the question bank and database are unchanged.
+  const [examNavFilter, setExamNavFilter] = useState("all");
+  const [examToolTab, setExamToolTab] = useState("tools");
+  const [examToolOpen, setExamToolOpen] = useState(true);
+  const [examTextSize, setExamTextSize] = useState(18);
+  const [examToolMessage, setExamToolMessage] = useState("");
+  const [examCalculator, setExamCalculator] = useState({ display: "0", stored: null, op: null, fresh: true });
+  const examStemRef = useRef(null);
+
 
   const userId = user?.id || null;
   const localReady = Boolean(userId && store.ownerId === userId);
@@ -435,8 +596,13 @@ function App() {
     if (!pool.length) return;
     const ids = presetIds ? pool.map((q) => q.id) : shuffle(pool).slice(0, Number(questionCount)).map((q) => q.id);
     const mode = overrideMode || examMode;
+    setExamNavFilter("all");
+    setExamToolTab("tools");
+    setExamToolOpen(true);
+    setExamTextSize(18);
+    setExamToolMessage("");
     setStore((prev) => ({ ...prev, session: {
-      ids, cursor: 0, answers: {}, checked: {}, eliminated: {}, flags: {},
+      ids, cursor: 0, answers: {}, checked: {}, eliminated: {}, flags: {}, highlights: {},
       mode, subject: presetIds ? "Selected questions" : subject,
       startedAt: Date.now(), durationSeconds: Math.max(90, ids.length * 90)
     } }));
@@ -593,6 +759,7 @@ function App() {
       </div>
     </>;
   }
+  // Keep the exam controls in the exam page, without modifying any other site tab.
   function Exam() {
     if (!session) return <div className="panel"><p>No active session.</p><button className="btn" onClick={() => navigate("practice")}>Create exam</button></div>;
     const q = byId.get(session.ids[session.cursor]);
@@ -601,62 +768,203 @@ function App() {
     const checked = !!session.checked[q.id];
     const reveal = session.mode === "tutor" && checked;
     const crossed = session.eliminated[q.id] || [];
+    const marked = session.highlights?.[q.id] || [];
     const answered = session.ids.filter((id) => Number.isInteger(session.answers[id])).length;
-    const minutes = remainingMs === null ? null : Math.floor(remainingMs / 60000);
-    const seconds = remainingMs === null ? null : Math.floor((remainingMs % 60000) / 1000);
-    return <>
-      <div className="spread" style={{ marginBottom: 14 }}>
-        <div><h1 style={{ marginBottom: 4 }}>{session.mode === "tutor" ? "Tutor practice" : "Timed exam"}</h1><span className="muted small">{session.subject} · Question {session.cursor + 1} of {session.ids.length}</span></div>
-        <div className="row"><button className="btn alt sm" onClick={() => navigate("dashboard")}>Save & exit</button><button className="btn sm" onClick={finishSession}>Finish exam</button></div>
+    const flagged = session.ids.filter((id) => records[id]?.flagged).length;
+    const remaining = session.ids.length - answered;
+    const progress = Math.round(100 * answered / session.ids.length);
+    const time = remainingMs === null ? null : [
+      Math.floor(remainingMs / 3600000),
+      Math.floor((remainingMs % 3600000) / 60000),
+      Math.floor((remainingMs % 60000) / 1000)
+    ].map((v) => String(v).padStart(2, "0")).join(":");
+    const listed = session.ids.map((id, i) => ({ id, i })).filter(({ id }) =>
+      examNavFilter === "all" ||
+      (examNavFilter === "unanswered" && !Number.isInteger(session.answers[id])) ||
+      (examNavFilter === "flagged" && !!records[id]?.flagged)
+    );
+    function confirmFinish() {
+      const warning = remaining
+        ? `You have ${remaining} unanswered question${remaining === 1 ? "" : "s"}. `
+        : "All questions have answers. ";
+      if (window.confirm(`${warning}Submit your exam now? This will end the session and show your results.`)) finishSession();
+    }
+    function saveAndExit() {
+      if (session.mode === "timed" && !window.confirm("Exit to the dashboard? Your timed exam will continue counting down until you return.")) return;
+      navigate("dashboard");
+    }
+    function highlightSelection() {
+      const selection = window.getSelection();
+      const stem = examStemRef.current;
+      if (!stem || !selection || selection.rangeCount === 0 || selection.isCollapsed) {
+        setExamToolMessage("Select words in the question stem first, then click Highlight.");
+        return;
+      }
+      const range = selection.getRangeAt(0);
+      if (!stem.contains(range.startContainer) || !stem.contains(range.endContainer)) {
+        setExamToolMessage("Select text within the question stem, not the answer choices.");
+        return;
+      }
+      try {
+        const prefix = range.cloneRange();
+        prefix.selectNodeContents(stem);
+        prefix.setEnd(range.startContainer, range.startOffset);
+        const start = prefix.toString().length;
+        const end = start + range.toString().length;
+        if (end <= start) return;
+        changeSession((s) => ({ highlights: {
+          ...(s.highlights || {}),
+          [q.id]: [...(s.highlights?.[q.id] || []), { start, end }]
+        } }));
+        selection.removeAllRanges();
+        setExamToolMessage("Selection highlighted. Highlights stay on this device during the session.");
+      } catch (error) {
+        setExamToolMessage("Could not highlight this selection. Try selecting only stem text.");
+      }
+    }
+    function clearHighlights() {
+      changeSession((s) => ({ highlights: { ...(s.highlights || {}), [q.id]: [] } }));
+      setExamToolMessage("Highlights cleared for this question.");
+    }
+    return <div className="examScreen" aria-label="FreeMedTrain exam workspace">
+      <div className="examHeader">
+        <div className="examIdentity">
+          <span className="examIcon" aria-hidden="true">✳</span>
+          <div>
+            <div className="examBrand">FreeMedTrain <span style={{ opacity: .63 }}> / Exam workspace</span></div>
+            <div className="examSubtitle">{session.subject} · {session.mode === "tutor" ? "Tutor mode" : "Timed practice"} · {displayName}</div>
+          </div>
+        </div>
+        <div className="examHeaderActions">
+          <div className={`examClock ${remainingMs !== null && remainingMs <= 300000 ? "urgent" : ""}`} role="timer" aria-label={time ? `Time remaining ${time}` : "Untimed exam"}>
+            <span>{time ? "Time remaining" : "Practice mode"}</span><strong>{time || "Untimed"}</strong>
+          </div>
+          <button className="examAction" type="button" onClick={() => setExamToolOpen((v) => !v)} aria-expanded={examToolOpen}>⚙ Tool kit</button>
+          <button className="examAction" type="button" onClick={saveAndExit}>Save &amp; exit</button>
+          <button className="examAction primary" type="button" onClick={confirmFinish}>Submit exam</button>
+        </div>
       </div>
-      <div className="examLayout">
-        <section className="panel">
-          <div className="spread"><span className="chip">{q.subject} · {q.topic}</span><button className="btn alt sm" onClick={() => editRecord(q.id, { flagged: !records[q.id]?.flagged })}>{records[q.id]?.flagged ? "★ Flagged" : "☆ Flag"}</button></div>
-          <h2 className="questionText">{q.question_text}</h2>
-          <div className="choices">
-            {q.answer_choices.map((choice, index) => {
-              const selected = answer === index;
-              const correct = reveal && index === q.correct_choice_index;
-              const wrong = reveal && selected && !correct;
-              return <div key={index} className={`choice ${selected ? "selected" : ""} ${correct ? "correct" : ""} ${wrong ? "wrong" : ""}`}>
-                <button type="button" disabled={reveal || crossed.includes(index)} style={{ flex: 1, display: "flex", gap: 10, alignItems: "start", border: 0, background: "transparent", textAlign: "left", color: "inherit", padding: 0, cursor: "inherit" }} onClick={() => changeSession((s) => ({ answers: { ...s.answers, [q.id]: index } }))}>
-                  <span className="letter">{String.fromCharCode(65 + index)}</span><span className={crossed.includes(index) ? "crossed" : ""}>{choice}</span>
-                </button>
-                {!reveal && <button type="button" className="xbtn" title="Cross out answer" onClick={() => changeSession((s) => {
-                  const old = s.eliminated[q.id] || [];
-                  const next = old.includes(index) ? old.filter((x) => x !== index) : [...old, index];
-                  const answers = { ...s.answers };
-                  if (next.includes(answers[q.id])) delete answers[q.id];
-                  return { eliminated: { ...s.eliminated, [q.id]: next }, answers };
-                })}>×</button>}
-              </div>;
-            })}
+      <div className="examProgress" role="progressbar" aria-label="Questions answered" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}><span style={{ width: `${progress}%` }} /></div>
+      <div className={`examWork ${examToolOpen ? "" : "noTools"}`}>
+        <aside className="examNavigator" aria-label="Question navigation">
+          <div className="examNavigatorTitle"><span>Questions</span><span>{session.ids.length} total</span></div>
+          <select className="examNavSelect" aria-label="Filter question navigator" value={examNavFilter} onChange={(e) => setExamNavFilter(e.target.value)}>
+            <option value="all">All questions</option>
+            <option value="unanswered">Unanswered ({remaining})</option>
+            <option value="flagged">Flagged ({flagged})</option>
+          </select>
+          <div className="examNavGrid">
+            {listed.map(({ id, i }) => <button
+              type="button" key={id}
+              className={`examNavNumber ${session.cursor === i ? "active" : ""} ${Number.isInteger(session.answers[id]) ? "answered" : ""} ${records[id]?.flagged ? "flagged" : ""}`}
+              aria-label={`Question ${i + 1}${Number.isInteger(session.answers[id]) ? ", answered" : ", unanswered"}${records[id]?.flagged ? ", flagged" : ""}`}
+              aria-current={session.cursor === i ? "step" : undefined}
+              onClick={() => { setExamToolMessage(""); changeSession(() => ({ cursor: i })); }}
+            >{i + 1}</button>)}
           </div>
-          {reveal && <div className={answer === q.correct_choice_index ? "success" : "error"} style={{ marginTop: 16 }}>
-            <b>{answer === q.correct_choice_index ? "Correct!" : `Correct answer: ${String.fromCharCode(65 + q.correct_choice_index)}`}</b>
-            <p>{q.explanation}</p>{q.source_reference && <p className="small">Reference: {q.source_reference}</p>}
-          </div>}
-          <div className="row" style={{ marginTop: 18 }}>
-            <button className="btn alt" disabled={session.cursor === 0} onClick={() => changeSession(() => ({ cursor: Math.max(0, session.cursor - 1) }))}>Previous</button>
-            {session.mode === "tutor" && !checked && <button className="btn" disabled={!Number.isInteger(answer)} onClick={() => changeSession((s) => ({ checked: { ...s.checked, [q.id]: true } }))}>Check answer</button>}
-            <button className="btn alt" disabled={session.cursor === session.ids.length - 1} onClick={() => changeSession(() => ({ cursor: Math.min(session.ids.length - 1, session.cursor + 1) }))}>Next</button>
+          {!listed.length && <p className="examToolHelp">No questions match this filter.</p>}
+          <div className="examLegend">
+            <div className="examLegendLine"><span className="examLegendLabel"><span className="examDot answered"/> Answered</span><strong>{answered}</strong></div>
+            <div className="examLegendLine"><span className="examLegendLabel"><span className="examDot"/> Unanswered</span><strong>{remaining}</strong></div>
+            <div className="examLegendLine"><span className="examLegendLabel"><span className="examDot flagged"/> Flagged</span><strong>{flagged}</strong></div>
           </div>
-          <hr className="divider" />
-          <label className="field">My notes (saved on this device)
-            <textarea value={records[q.id]?.note || ""} maxLength={2000} placeholder="Add a reminder or study note..." onChange={(e) => editRecord(q.id, { note: e.target.value })} />
-          </label>
-        </section>
-        <aside className="panel stack">
-          <h3 className="cardTitle">Exam navigator</h3>
-          {remainingMs !== null && <span className="chip">⏱ {minutes}:{String(seconds).padStart(2, "0")} remaining</span>}
-          <div className="questionNav">{session.ids.map((id, i) => <button key={id} title={`Question ${i + 1}`} className={`${i === session.cursor ? "active" : ""} ${Number.isInteger(session.answers[id]) ? "answered" : ""} ${records[id]?.flagged ? "flagged" : ""}`} onClick={() => changeSession(() => ({ cursor: i }))}>{i + 1}</button>)}</div>
-          <div className="spread small"><span>Answered</span><b>{answered}/{session.ids.length}</b></div>
-          <div className="spread small"><span>Flagged</span><b>{session.ids.filter((id) => records[id]?.flagged).length}</b></div>
-          <button className="btn full" onClick={finishSession}>Submit all answers</button>
-          <p className="muted small">This unfinished exam is saved locally. Export your progress for a portable backup.</p>
+          <p className="examToolHelp" style={{ marginTop: 22 }}>Your choices are saved in this browser as you work. Timed practice ends automatically when time runs out.</p>
         </aside>
+
+        <section className="examQuestionPane">
+          <div className="examQuestionBody">
+            <div className="examQuestionMeta">
+              <div><div className="examQuestionLabel">Question {session.cursor + 1} of {session.ids.length}</div><div className="examTopicLabel">{q.subject} · {q.topic}</div></div>
+              <button className={`examFlagButton ${records[q.id]?.flagged ? "on" : ""}`} type="button" aria-pressed={!!records[q.id]?.flagged} onClick={() => editRecord(q.id, { flagged: !records[q.id]?.flagged })}>{records[q.id]?.flagged ? "⚑ Flagged" : "⚐ Flag question"}</button>
+            </div>
+            <p className="examStem" style={{ fontSize: examTextSize }} ref={examStemRef}>{renderMarkedStem(q.question_text, marked)}</p>
+            <div className="examAnswerHeading">Select one answer · {Number.isInteger(answer) ? `Selected: ${String.fromCharCode(65 + answer)}` : "No answer selected"}</div>
+            <div className="examChoiceList">
+              {q.answer_choices.map((choice, index) => {
+                const selected = answer === index;
+                const correct = reveal && index === q.correct_choice_index;
+                const wrong = reveal && selected && !correct;
+                const isCrossed = crossed.includes(index);
+                return <div key={index} className={`examChoiceRow ${selected ? "selected" : ""} ${correct ? "correct" : ""} ${wrong ? "wrong" : ""}`}>
+                  <button type="button" className="examChoiceButton" disabled={reveal || isCrossed}
+                    aria-pressed={selected} aria-label={`${String.fromCharCode(65 + index)}. ${choice}`}
+                    onClick={() => changeSession((s) => ({ answers: { ...s.answers, [q.id]: index } }))}>
+                    <span className="examRadio" aria-hidden="true">{selected || correct ? "✓" : ""}</span>
+                    <span className="examChoiceText" style={{ fontSize: Math.max(14, examTextSize - 1), textDecoration: isCrossed ? "line-through" : "none", opacity: isCrossed ? .53 : 1 }}><b style={{ marginRight: 7 }}>{String.fromCharCode(65 + index)}.</b>{choice}</span>
+                  </button>
+                  {!reveal && <button type="button" className="examStrike" title={isCrossed ? "Restore choice" : "Cross out choice"} aria-label={`${isCrossed ? "Restore" : "Cross out"} answer ${String.fromCharCode(65 + index)}`} aria-pressed={isCrossed} onClick={() => changeSession((s) => {
+                    const old = s.eliminated[q.id] || [];
+                    const next = old.includes(index) ? old.filter((x) => x !== index) : [...old, index];
+                    const answers = { ...s.answers };
+                    if (next.includes(answers[q.id])) delete answers[q.id];
+                    return { eliminated: { ...s.eliminated, [q.id]: next }, answers };
+                  })}>S̸</button>}
+                </div>;
+              })}
+            </div>
+            {reveal && <div className={`examFeedback ${answer === q.correct_choice_index ? "success" : "error"}`} role="status">
+              <strong>{answer === q.correct_choice_index ? "Correct answer" : `Correct answer: ${String.fromCharCode(65 + q.correct_choice_index)}`}</strong>
+              <p style={{ marginBottom: 0 }}>{q.explanation}</p>
+              {q.source_reference && <p className="examToolHelp">Source: {q.source_reference}</p>}
+            </div>}
+          </div>
+          <div className="examBottomBar">
+            <span className="examBottomCount">{session.cursor + 1} of {session.ids.length} questions · {answered} answered</span>
+            <div className="examBottomButtons">
+              <button className="examBtn" type="button" disabled={session.cursor === 0} onClick={() => { setExamToolMessage(""); changeSession(() => ({ cursor: Math.max(0, session.cursor - 1) })); }}>← Previous</button>
+              {session.mode === "tutor" && !checked && <button className="examBtn primary" type="button" disabled={!Number.isInteger(answer)} onClick={() => changeSession((s) => ({ checked: { ...s.checked, [q.id]: true } }))}>Check answer</button>}
+              <button className="examBtn primary" type="button" disabled={session.cursor === session.ids.length - 1} onClick={() => { setExamToolMessage(""); changeSession(() => ({ cursor: Math.min(session.ids.length - 1, session.cursor + 1) })); }}>Next →</button>
+            </div>
+          </div>
+        </section>
+
+        {examToolOpen && <aside className="examTools" aria-label="Exam tools">
+          <div className="examToolTitle">Tool kit</div>
+          <div className="examToolTabs" role="tablist" aria-label="Exam tool tabs">
+            {[["tools", "Tools"], ["notes", "Notes"], ["calculator", "Calc"]].map(([key, label]) =>
+              <button key={key} type="button" role="tab" aria-selected={examToolTab === key} className={examToolTab === key ? "active" : ""} onClick={() => setExamToolTab(key)}>{label}</button>)}
+          </div>
+          {examToolTab === "tools" && <>
+            <div className="examToolSection">
+              <div className="examToolLabel">Highlighter</div>
+              <div className="examToolRow">
+                <button className="examToolButton" type="button" onMouseDown={(event) => event.preventDefault()} onClick={highlightSelection}>🟨 Highlight</button>
+                <button className="examToolButton" type="button" onClick={clearHighlights}>Clear</button>
+              </div>
+              <p className="examToolHelp">Drag to select words in the question stem, then click Highlight.</p>
+              {examToolMessage && <p className="examToolHelp" role="status">{examToolMessage}</p>}
+            </div>
+            <div className="examToolSection">
+              <div className="examToolLabel">Adjust text size</div>
+              <div className="examToolRow">
+                <button className="examToolButton" type="button" aria-label="Decrease question text size" disabled={examTextSize <= 14} onClick={() => setExamTextSize((v) => Math.max(14, v - 2))}>A −</button>
+                <button className="examToolButton" type="button" aria-label="Increase question text size" disabled={examTextSize >= 28} onClick={() => setExamTextSize((v) => Math.min(28, v + 2))}>A +</button>
+              </div>
+            </div>
+            <div className="examToolSection">
+              <div className="examToolLabel">Session information</div>
+              <div className="examLegendLine"><span>Mode</span><strong>{session.mode === "tutor" ? "Tutor" : "Timed"}</strong></div>
+              <div className="examLegendLine"><span>Answered</span><strong>{answered} / {session.ids.length}</strong></div>
+              <div className="examLegendLine"><span>Flagged</span><strong>{flagged}</strong></div>
+              <p className="examToolHelp">This is a practice exam. No lockdown or proctoring software is active.</p>
+            </div>
+          </>}
+          {examToolTab === "notes" && <>
+            <div className="examToolLabel">Notes for question {session.cursor + 1}</div>
+            <textarea className="examNote" maxLength={2000} value={records[q.id]?.note || ""} placeholder="Write notes or reminders here..." onChange={(e) => editRecord(q.id, { note: e.target.value })} />
+            <p className="examToolHelp">Notes are stored on your device. They are not shared with instructors or other students.</p>
+          </>}
+          {examToolTab === "calculator" && <>
+            <div className="examToolLabel">Basic calculator</div>
+            <div className="examCalcDisplay" role="status" aria-label="Calculator display">{examCalculator.display}</div>
+            <div className="examCalcGrid">{["C", "±", "÷", "×", "7", "8", "9", "−", "4", "5", "6", "+", "1", "2", "3", "=", "0", "."].map((key) =>
+              <button className={`examCalcKey ${["+", "−", "×", "÷"].includes(key) ? "op" : ""} ${key === "=" ? "equals" : ""}`} key={key} type="button" onClick={() => setExamCalculator((c) => calculatorReducer(c, key))}>{key}</button>)}
+            </div>
+            <p className="examToolHelp">For practice only; use whichever calculator your actual exam permits.</p>
+          </>}
+        </aside>}
       </div>
-    </>;
+    </div>;
   }
   function Results() {
     const result = history[0];
@@ -842,13 +1150,13 @@ function App() {
     </>;
   }
 
-  return <><style>{CSS}</style><div className="shell">
-    <header className="top">
+  return <><style>{CSS}</style><div className={`shell ${page === "exam" && session ? "examShell" : ""}`}>
+    {!(page === "exam" && session) && <header className="top">
       <div className="brand"><span className="brandIcon">✳</span>FreeMedTrain</div>
       {user && <><nav className="nav" aria-label="Main navigation">
         {[ ["dashboard","Dashboard"], ["practice","Practice"], ["library","Question Bank"], ["contribute","Contribute"], ["progress","Progress"], ["backup","Backup"] ].map(([key,label]) => <button key={key} className={page === key ? "active" : ""} onClick={() => navigate(key)}>{label}</button>)}
       </nav><span className="userChip">{displayName}</span></>}
-    </header>
+    </header>}
     {checking ? <section className="panel">Checking your session...</section> : !user ? <>
       <section className="panel hero"><div className="eyebrow">FREE · OPEN SOURCE · COMMUNITY POWERED</div><h1>Medical education, accessible to everyone.</h1><p>Practice approved clinical and foundational questions, revisit weak areas, and contribute to an independent learning community.</p></section>
       <section className="panel authCard stack">
@@ -866,11 +1174,11 @@ function App() {
         {authError && <div role="alert" className="error">{authError}</div>}
         {authNotice && <div role="status" className="success">{authNotice}</div>}
       </section>
-    </> : !localReady ? <section className="panel">Loading your study workspace...</section> : <main className="stack">
-      <div className="spread">
+    </> : !localReady ? <section className="panel">Loading your study workspace...</section> : <main className={page === "exam" && session ? "examMain" : "stack"}>
+      {!(page === "exam" && session) && <div className="spread">
         <span className="small muted">Signed in as {user.email}</span>
         <button className="btn alt sm" onClick={signOut}>Sign out</button>
-      </div>
+      </div>}
       {page === "dashboard" && Dashboard()}
       {page === "practice" && PracticeSetup()}
       {page === "exam" && Exam()}
@@ -880,7 +1188,7 @@ function App() {
       {page === "progress" && Progress()}
       {page === "backup" && Backup()}
     </main>}
-    <footer className="footer">FreeMedTrain is an independent medical education project. Approved practice questions are retrieved from Supabase database and Storage. Not affiliated with USMLE, NBME, or NBOME; not a substitute for clinical guidance.</footer>
+    {!(page === "exam" && session) && <footer className="footer">FreeMedTrain is an independent medical education project. Approved practice questions are retrieved from Supabase database and Storage. Not affiliated with USMLE, NBME, or NBOME; not a substitute for clinical guidance.</footer>}
   </div></>;
 }
 
