@@ -13,6 +13,11 @@ const EMPTY_STORE = { ownerId: null, displayName: "", records: {}, history: [], 
 // Student-generated batches are stored as compact JSON files in Supabase Storage.
 // The database stores only one lightweight metadata row per batch.
 const BATCH_BUCKET = "question-batches";
+const EQUATION_BUCKET = "equation-batches";
+const MAX_EQUATION_BATCHES = 30;
+const MAX_EQUATIONS_LOADED = 1000;
+const MAX_EQUATIONS_PER_FILE = 50;
+const MAX_EQUATION_FILE_BYTES = 512 * 1024;
 const MAX_BATCH_QUESTIONS = 50;
 const MAX_BATCH_BYTES = 512 * 1024;
 const MAX_APPROVED_BATCHES = 30;
@@ -28,6 +33,8 @@ function compactAttemptHistory(items) {
   }));
 }
 const CHATGPT_BATCH_PROMPT = "You are creating ORIGINAL medical study questions for the FreeMedTrain community question bank, using only course material I am permitted to use and share as a source of medical facts.\n\nCOPYRIGHT AND INTEGRITY REQUIREMENTS\n- Write new questions in your own original wording and structure, even if the course materials include questions. Do NOT copy, closely paraphrase, or reconstruct instructor-written practice quizzes, professor exams, textbooks, commercial question banks, USMLE/COMLEX questions, or recalled/protected exam questions.\n- Do not include assessment items supplied in confidence, patient-identifying details, or materials whose use violates course or institution rules.\n- Reference permitted lecture/document names as sources for concepts only, without inventing citations or page numbers. Do not reproduce lengthy source passages.\n- AI-assisted output is NOT automatically copyright-safe. Check that every question is independently written, medically accurate, and permissible to share. If sources are insufficient, generate fewer questions.\n\nTASK\nCreate up to 25 high-quality, ORIGINAL single-best-answer multiple-choice practice questions, based on the permitted study materials in this ChatGPT Project. Group each item by its medical SUBJECT (e.g. Anatomy, Pathology, Physiology), TOPIC (specific subject topic), and COURSE BLOCK (e.g. Block 1, Block 2, Block 3, Cardiovascular Block). If a block is not known from the materials, use \"Unassigned\"; never guess an assignment. Every question must have one defensible correct choice, plausible distractors, and a checked explanation.\n\nOUTPUT FORMAT\nReturn one downloadable UTF-8 JSON file named FreeMedTrain_questions.json, containing ONE object with:\nschema_version: number 1\ntitle: meaningful contribution title, 3 to 120 characters\nsource_notes: permitted source document summary, no more than 500 characters\nblock: common block name, or \"Unassigned\" if multiple/unknown blocks\nquestions: array of 1 to 50 objects\n\nEach object in questions must have:\nblock: course block for THIS question (e.g. \"Block 3\")\nsubject: discipline (e.g. \"Anatomy\")\ntopic: specific topic (e.g. \"Abdominal Wall\")\nquestion_type: exactly \"multiple_choice\"\nquestion_text: independently written clinical/science stem, 20 to 2000 characters\nanswer_choices: array of 4 or 5 distinct strings, with no option letters\ncorrect_choice_index: zero-based integer position of the correct choice\nexplanation: correct reasoning and main distractor distinctions, 20 to 3000 characters\nsource_reference: actual permitted lecture or file name(s)\n\nGenerate standard valid JSON using double quotes, not a Markdown code block. Do not include any study material or unrelated text in the file. Verify every answer against the exact answer_choices order, each question's block/subject/topic, originality, source support, lack of duplicates, and JSON validity before finalizing. Provide a downloadable .json file; if you cannot, provide raw JSON alone that can be saved as the file.";
+
+const EQUATION_BATCH_PROMPT = "You are helping me create ORIGINAL medical equation-reference cards for FreeMedTrain, using permitted class materials in this ChatGPT Project.\n\nCOPYRIGHT, ACCURACY, AND PERMISSION RULES\n- Use sources I am allowed to use for creating and sharing original educational summaries. Do not reproduce instructor question banks, protected exam items, copyrighted explanatory passages, diagrams, or confidential materials.\n- A mathematical/scientific formula may be a general fact, but WRITE all explanations and examples independently. Do not reproduce a lecture's exact worked example.\n- Include only formulas supported by the materials. Double-check clinical units, applicability, approximations, and variable definitions. Do not invent citations or page numbers.\n- No personally identifying patient information. This is a study reference, not treatment guidance.\n- Each equation must have a clear title, course block, subject, topic, formula, explanation, variable meanings, and the actual permitted source title. If unsure of the block, write \"Unassigned\".\n\nTASK\nPrepare up to 25 high-quality equation-reference entries from my class materials, or fewer if insufficient. Include formulas for physiology, biostatistics, pharmacokinetics, and other relevant material only when present. Explain what each equation means and when it can or cannot be used. Add a short ORIGINAL numerical worked example when appropriate.\n\nDOWNLOADABLE JSON FORMAT (MANDATORY)\nCreate a downloadable UTF-8 file named FreeMedTrain_equations.json. Output ONE JSON object, not Markdown, with:\n- \"schema_version\": 1\n- \"title\": a contribution title 3-120 characters\n- \"source_notes\": authorized source-document description, max 500 characters\n- \"block\": common course block or \"Unassigned\" if mixed/unknown\n- \"equations\": an array of 1-50 objects\n\nEach equation object must contain exactly these fields:\n- \"block\": its course block, e.g. \"Block 3\"\n- \"subject\": medical discipline, e.g. \"Pharmacology\"\n- \"topic\": specific topic, e.g. \"Pharmacokinetics\"\n- \"name\": brief equation title\n- \"formula\": compact plain-text/Unicode formula, e.g. \"Dose = (CL × C_ss × τ) / F\". Use readable symbols like ×, Δ, Σ, √ and subscripts; do NOT use raw LaTeX commands, Markdown, MathML, or HTML.\n- \"explanation\": original explanation of the formula and when it applies (20-3000 characters)\n- \"variables\": an array of objects with \"symbol\" and \"meaning\" (units where relevant)\n- \"worked_example\": optional original example as plain text (may be an empty string)\n- \"source_reference\": real permitted lecture/document file name(s), not invented citations\n\nEvery formula must be accurate and dimensionally sound. The site supports JSON text, not images or HTML. Confirm all items are distinct, all fields are valid, and the JSON parses before delivering the downloadable file. Never include the actual source files or exam questions in the JSON file.";
 
 function normalizeBlockLabel(input) {
   const value = typeof input === "string" ? input.trim() : "";
@@ -121,6 +128,75 @@ function validateQuestionBatch(raw) {
   return { document, compactJSON, sizeBytes, counts };
 }
 
+
+// Equation files are intentionally separate from question files. No HTML or
+// images are interpreted; formula and explanation strings render as plain text.
+function validateEquationBatch(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.schema_version !== 1) {
+    throw new Error("This is not a FreeMedTrain equation JSON file (schema_version must be 1).");
+  }
+  if (raw.block != null && typeof raw.block !== "string") {
+    throw new Error("Batch block must be text.");
+  }
+  const block = normalizeBlockLabel(raw.block);
+  const title = typeof raw.title === "string" ? raw.title.trim() : "";
+  const sourceNotes = typeof raw.source_notes === "string" ? raw.source_notes.trim() : "";
+  if (title.length < 3 || title.length > 120) throw new Error("Title must be 3-120 characters.");
+  if (sourceNotes.length > 500) throw new Error("Source notes must be at most 500 characters.");
+  if (!Array.isArray(raw.equations) || raw.equations.length < 1 || raw.equations.length > MAX_EQUATIONS_PER_FILE) {
+    throw new Error(`Include 1-${MAX_EQUATIONS_PER_FILE} equations per file.`);
+  }
+  const seen = new Set();
+  const equations = raw.equations.map((item, index) => {
+    const which = `Equation ${index + 1}`;
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`${which} is invalid.`);
+    function field(key, min, max, optional = false) {
+      const value = typeof item[key] === "string" ? item[key].trim() : "";
+      if ((!value && !optional) || value.length < (optional ? 0 : min) || value.length > max) {
+        throw new Error(`${which}: ${key} must be ${optional ? "0" : min}-${max} characters.`);
+      }
+      return value;
+    }
+    if (item.block != null && typeof item.block !== "string") throw new Error(`${which}: block must be text.`);
+    const entry = {
+      block: normalizeBlockLabel(item.block || block),
+      subject: field("subject", 2, 80),
+      topic: field("topic", 2, 120),
+      name: field("name", 3, 120),
+      formula: field("formula", 3, 600),
+      explanation: field("explanation", 20, 3000),
+      variables: [],
+      worked_example: field("worked_example", 0, 1500, true),
+      source_reference: field("source_reference", 1, 350)
+    };
+    if (/<\/?[A-Za-z][^>]*>|\\(?:frac|begin|end|text|displaystyle)\b/.test(entry.formula)) {
+      throw new Error(`${which}: use readable plain-text/Unicode formulas, not HTML or LaTeX commands.`);
+    }
+    if (item.variables != null && (!Array.isArray(item.variables) || item.variables.length > 20)) {
+      throw new Error(`${which}: variables must be a list of up to 20 definitions.`);
+    }
+    entry.variables = (item.variables || []).map((variable, i) => {
+      if (!variable || typeof variable !== "object" || Array.isArray(variable)) throw new Error(`${which}: invalid variable ${i + 1}.`);
+      const symbol = typeof variable.symbol === "string" ? variable.symbol.trim() : "";
+      const meaning = typeof variable.meaning === "string" ? variable.meaning.trim() : "";
+      if (!symbol || symbol.length > 40 || meaning.length < 3 || meaning.length > 250) {
+        throw new Error(`${which}: variable ${i + 1} needs a symbol (1-40) and meaning (3-250).`);
+      }
+      return { symbol, meaning };
+    });
+    const signature = JSON.stringify([entry.block, entry.subject.toLowerCase(), entry.name.toLowerCase(), entry.formula]);
+    if (seen.has(signature)) throw new Error(`${which}: duplicate formula entry.`);
+    seen.add(signature);
+    return entry;
+  });
+  const document = { schema_version: 1, title, source_notes: sourceNotes, block, equations };
+  const compactJSON = JSON.stringify(document);
+  const sizeBytes = new Blob([compactJSON], { type: "application/json" }).size;
+  if (sizeBytes > MAX_EQUATION_FILE_BYTES) throw new Error("File exceeds the 512 KB limit.");
+  const counts = {};
+  equations.forEach((eq) => { counts[eq.subject] = (counts[eq.subject] || 0) + 1; });
+  return { document, compactJSON, sizeBytes, counts };
+}
 
 function loadLocal(userId) {
   try {
@@ -324,6 +400,49 @@ const CSS = `
 
 @media(max-width:930px){.grid4{grid-template-columns:repeat(2,1fr)}.grid{grid-template-columns:repeat(2,1fr)}.examLayout{grid-template-columns:1fr}}
 @media(max-width:630px){.shell{padding:14px 12px 40px}.top{align-items:flex-start}.brand{font-size:17px}.nav{width:100%}.nav button{padding:8px}.hero{padding:23px}.panel{padding:17px}.grid,.grid2{grid-template-columns:1fr}.grid4{grid-template-columns:repeat(2,minmax(0,1fr))}.questionText{font-size:16px}.questionNav{grid-template-columns:repeat(8,minmax(0,1fr))}.meterRow{grid-template-columns:90px 1fr 42px}.bigScore{font-size:50px}}
+
+/* FreeMedTrain sidebar study map and equation reference (existing blue/neutral palette). */
+.shell.workspaceShell{max-width:1480px;width:100%;}
+.studyLayout{display:grid;grid-template-columns:248px minmax(0,1fr);align-items:start;gap:24px}
+.studySidebar{position:sticky;top:14px;max-height:calc(100vh - 26px);overflow-y:auto;border:1px solid #dae3f0;border-radius:16px;background:#eef2f9;padding:18px 12px;scrollbar-width:thin}
+.sideTitle{font-size:10px;font-weight:900;letter-spacing:.15em;color:#70809d;text-transform:uppercase;margin:5px 9px 8px}
+.sideMenu{display:grid;gap:2px;margin-bottom:19px}
+.sideMenu button{display:flex;align-items:center;gap:9px;text-align:left;border:1px solid transparent;border-radius:9px;padding:10px 11px;background:transparent;color:#40516d;font-weight:730;font-size:13px;min-width:0;width:100%}
+.sideMenu button:hover,.sideMenu button.active{background:#fff;border-color:#d4deed;color:#244b9d}
+.sideMenu .sideNo{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;color:#92a0b4;font-size:11px;width:23px;flex-shrink:0}
+.sideMenu .sideCount{margin-left:auto;background:#e3eaf6;border-radius:6px;padding:1px 6px;color:#5e7295;font-size:10px;white-space:nowrap}
+.sideMap{border-top:1px solid #d7e0ed;padding-top:12px;margin-top:7px}
+.sideMap details{border-bottom:1px solid #d8e0ed;padding:7px 3px}
+.sideMap summary{cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-weight:750;color:#34455f;list-style:auto;padding:4px 7px}
+.sideMap summary::marker{color:#8b9cba}
+.sideMap summary small{font-size:10px;color:#7888a2;font-weight:600}
+.sideMap .sideMapActions{display:grid;gap:4px;margin:8px 0 4px 13px}
+.sideMap .sideMapActions button{border:0;background:transparent;border-radius:6px;padding:7px 10px;color:#536787;font-size:11px;text-align:left}
+.sideMap .sideMapActions button:hover{background:#fff;color:#2b52a4}
+.sidePrivacy{border-top:1px solid #d5deeb;padding:12px 9px 2px;color:#76839a;font-size:11px;line-height:1.6}
+.workspaceContent{min-width:0;display:grid;gap:14px}
+.workspaceContent .topLine{padding:0 0 8px;border-bottom:1px solid #e2e8f1}
+.equationFilters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.equationViewControls{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.equationViewControls button{font-size:12px}
+.equationCards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.equationCards.listView{grid-template-columns:1fr}
+.equationCard{min-width:0;display:grid;gap:11px;align-content:start}
+.equationCard h2{font-size:18px;margin:0}
+.equationMeta{display:flex;gap:7px;flex-wrap:wrap;font-size:11px;color:#6b7a90}
+.equationReadout{font-family:Cambria,'Cambria Math','Times New Roman',Georgia,serif;font-size:23px;line-height:1.5;letter-spacing:.01em;white-space:pre-wrap;overflow-wrap:anywhere;padding:16px 18px;border-radius:11px;background:#f3f6fb;color:#233d71;border:1px solid #dfe7f3;min-width:0}
+.equationCard .equationDescription{font-size:13px;line-height:1.66;white-space:pre-wrap;color:#3d4a61;margin:0}
+.equationCard .equationVariables{display:grid;gap:6px;font-size:12px}
+.equationCard .equationVariables>div{display:flex;gap:12px;align-items:start;border-bottom:1px solid #e8edf5;padding-bottom:5px}
+.equationCard .equationVariables code{font-family:Cambria,Georgia,serif;min-width:48px;font-size:14px;color:#254b95}
+.equationCard details{font-size:12px;color:#52637d}
+.equationCard summary{cursor:pointer;font-weight:750}
+.equationCard .equationSource{border-top:1px solid #e3e8f2;padding-top:9px;font-size:11px;color:#77849c;overflow-wrap:anywhere}
+.equationEmpty{padding:25px;border:1px dashed #cdd7e7;border-radius:12px;text-align:center;color:#687992;background:#f8faff}
+.equationModeBar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}
+@media(max-width:1050px){.studyLayout{grid-template-columns:214px minmax(0,1fr);gap:13px}.studySidebar{padding:12px 8px}.equationCards{grid-template-columns:1fr}}
+@media(max-width:760px){.studyLayout{display:flex;flex-direction:column;gap:13px}.studySidebar{width:100%;position:static;max-height:none;padding:10px 12px}.studySidebar .sideTitle{margin:3px 4px 6px}.sideMenu{display:flex;gap:6px;overflow-x:auto;max-width:100%;padding:0 0 4px;margin-bottom:5px}.sideMenu button{white-space:nowrap;width:auto;flex-shrink:0;padding:8px 10px}.sideMenu button .sideNo{display:none}.sideMap,.sidePrivacy{display:none}.workspaceContent{width:100%}.equationFilters{grid-template-columns:1fr 1fr}}
+@media(max-width:480px){.equationFilters{grid-template-columns:1fr}.equationReadout{font-size:19px}}
 `;
 
 function App() {
@@ -337,6 +456,18 @@ function App() {
   const [authNotice, setAuthNotice] = useState("");
   const [store, setStore] = useState(EMPTY_STORE);
   const [questions, setQuestions] = useState([]);
+  const [equations, setEquations] = useState([]);
+  const [loadingEquations, setLoadingEquations] = useState(false);
+  const [equationError, setEquationError] = useState("");
+  const [equationLoadWarning, setEquationLoadWarning] = useState("");
+  const [equationRefresh, setEquationRefresh] = useState(0);
+  const [equationSearch, setEquationSearch] = useState("");
+  const [equationBlock, setEquationBlock] = useState("All blocks");
+  const [equationSubject, setEquationSubject] = useState("All subjects");
+  const [equationTopic, setEquationTopic] = useState("All topics");
+  const [equationDisplay, setEquationDisplay] = useState("cards");
+  const [equationReveals, setEquationReveals] = useState({});
+  const [equationLimit, setEquationLimit] = useState(30);
   const [loadingBank, setLoadingBank] = useState(false);
   const [bankError, setBankError] = useState("");
   const [limitReached, setLimitReached] = useState(false);
@@ -363,6 +494,15 @@ function App() {
   const [clock, setClock] = useState(Date.now());
   const [importMessage, setImportMessage] = useState("");
   const [fileBatch, setFileBatch] = useState(null);
+  const [eqFileBatch, setEqFileBatch] = useState(null);
+  const [eqBatchRights, setEqBatchRights] = useState(false);
+  const [eqBatchBusy, setEqBatchBusy] = useState(false);
+  const [eqBatchError, setEqBatchError] = useState("");
+  const [eqBatchNotice, setEqBatchNotice] = useState("");
+  const [eqMyBatches, setEqMyBatches] = useState([]);
+  const [eqListError, setEqListError] = useState("");
+  const [eqBatchRefresh, setEqBatchRefresh] = useState(0);
+  const [eqRetryBatch, setEqRetryBatch] = useState(null);
   const [batchBlockOverride, setBatchBlockOverride] = useState("");
   const [batchRights, setBatchRights] = useState(false);
   const [batchBusy, setBatchBusy] = useState(false);
@@ -418,6 +558,17 @@ function App() {
     setViewedAttemptId(null);
     setLocalSaveWarning("");
     setFileBatch(null);
+    setEqFileBatch(null);
+    setEqBatchRights(false);
+    setEqBatchError("");
+    setEqBatchNotice("");
+    setEqMyBatches([]);
+    setEqRetryBatch(null);
+    setEquationBlock("All blocks");
+    setEquationSubject("All subjects");
+    setEquationTopic("All topics");
+    setEquationSearch("");
+    setEquationReveals({});
     setBatchBlockOverride("");
     setBatchRights(false);
     setBatchError("");
@@ -572,8 +723,99 @@ function App() {
     return () => clearInterval(timer);
   }, [page, session?.startedAt, session?.mode]);
 
+  // Published equation references are always fetched from approved private files.
+  // They never become question rows and never store study-file originals.
+  useEffect(() => {
+    if (!userId) {
+      setEquations([]); setLoadingEquations(false); setEquationError(""); setEquationLoadWarning("");
+      return;
+    }
+    let cancelled = false;
+    async function loadEquations() {
+      setLoadingEquations(true);
+      setEquationError("");
+      setEquationLoadWarning("");
+      try {
+        const { data: batches, error } = await supabase.from("equation_batches")
+          .select("id, storage_path, submitted_at")
+          .eq("status", "approved")
+          .order("approved_at", { ascending: false })
+          .limit(MAX_EQUATION_BATCHES);
+        if (error) throw error;
+        const collected = [];
+        let skipped = 0;
+        for (let index = 0; index < (batches || []).length && collected.length < MAX_EQUATIONS_LOADED; index += 4) {
+          const group = batches.slice(index, index + 4);
+          const items = await Promise.all(group.map(async (batch) => {
+            try {
+              const { data: blob, error: storageError } = await supabase.storage
+                .from(EQUATION_BUCKET).download(batch.storage_path);
+              if (storageError) throw storageError;
+              const valid = validateEquationBatch(JSON.parse(await blob.text()));
+              return valid.document.equations.map((eq, n) => ({
+                ...eq, id: `${batch.id}:${n}`, created_at: batch.submitted_at
+              }));
+            } catch (err) {
+              console.warn("FreeMedTrain: unavailable equation file", batch.id, err);
+              return null;
+            }
+          }));
+          if (cancelled) return;
+          items.forEach((list) => {
+            if (!list) skipped += 1;
+            else collected.push(...list.slice(0, Math.max(0, MAX_EQUATIONS_LOADED - collected.length)));
+          });
+        }
+        if (!cancelled) {
+          setEquations(collected);
+          if (skipped) setEquationLoadWarning(`${skipped} approved equation file(s) could not be loaded. Please contact a moderator.`);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setEquations([]);
+          setEquationError("Equation references are not available yet. The site administrator may need to finish setup.");
+        }
+        console.warn("FreeMedTrain: equation library unavailable", err);
+      } finally {
+        if (!cancelled) setLoadingEquations(false);
+      }
+    }
+    loadEquations();
+    return () => { cancelled = true; };
+  }, [userId, equationRefresh]);
+
+  // Contributors can see their own pending, approved, and rejected submissions.
+  useEffect(() => {
+    if (page !== "equation-upload" || !userId) return;
+    let active = true;
+    async function loadEquationSubmissions() {
+      setEqListError("");
+      const { data, error } = await supabase.from("equation_batches")
+        .select("id, title, equation_count, status, submitted_at, storage_path")
+        .eq("submitted_by", userId)
+        .order("submitted_at", { ascending: false })
+        .limit(20);
+      if (!active) return;
+      if (error) setEqListError("Equation submissions are unavailable. Please check whether the equation-upload setup is complete.");
+      else setEqMyBatches(data || []);
+    }
+    loadEquationSubmissions();
+    return () => { active = false; };
+  }, [page, userId, eqBatchRefresh]);
+
   const byId = useMemo(() => new Map(questions.map((q) => [q.id, q])), [questions]);
   const subjects = useMemo(() => [...new Set(questions.map((q) => q.subject))].sort(), [questions]);
+  const equationBlocks = useMemo(() => [...new Set(equations.map((eq) => eq.block || "Unassigned"))].sort(sortBlocks), [equations]);
+  const allMapBlocks = useMemo(() => [...new Set([...questions.map((q) => q.block || "Unassigned"), ...equationBlocks])].sort(sortBlocks), [questions, equationBlocks]);
+  const eqAvailableSubjects = useMemo(() => [...new Set(equations.filter((eq) => equationBlock === "All blocks" || eq.block === equationBlock).map((eq) => eq.subject))].sort(), [equations, equationBlock]);
+  const eqAvailableTopics = useMemo(() => [...new Set(equations.filter((eq) => (equationBlock === "All blocks" || eq.block === equationBlock) && (equationSubject === "All subjects" || eq.subject === equationSubject)).map((eq) => eq.topic))].sort(), [equations, equationBlock, equationSubject]);
+  const filteredEquations = equations.filter((eq) => {
+    const matches = (equationBlock === "All blocks" || eq.block === equationBlock) &&
+      (equationSubject === "All subjects" || eq.subject === equationSubject) &&
+      (equationTopic === "All topics" || eq.topic === equationTopic);
+    const term = equationSearch.trim().toLowerCase();
+    return matches && (!term || [eq.name, eq.formula, eq.explanation, eq.subject, eq.topic, eq.block].join(" ").toLowerCase().includes(term));
+  });
   const blocks = useMemo(() => [...new Set(questions.map((q) => q.block || "Unassigned"))].sort(sortBlocks), [questions]);
   const blockQuestions = useMemo(() => selectedBlock === "All blocks"
     ? questions : questions.filter((q) => (q.block || "Unassigned") === selectedBlock), [questions, selectedBlock]);
@@ -725,6 +967,64 @@ function App() {
     }
   }
 
+  async function selectEquationFile(event) {
+    const file = event.target.files?.[0];
+    setEqBatchError(""); setEqBatchNotice(""); setEqBatchRights(false);
+    setEqRetryBatch(null); setEqFileBatch(null);
+    if (!file) return;
+    if (file.size > MAX_EQUATION_FILE_BYTES) {
+      setEqBatchError("That JSON file is larger than 512 KB. Please split it into smaller files.");
+      return;
+    }
+    try {
+      setEqFileBatch(validateEquationBatch(JSON.parse(await file.text())));
+    } catch (error) {
+      setEqBatchError(error.message || "Could not read your equation JSON file.");
+    } finally {
+      // Let the same file be selected again after correcting an upload issue.
+      event.target.value = "";
+    }
+  }
+
+  async function submitEquationBatch() {
+    if (!user || !eqFileBatch || !eqBatchRights || eqBatchBusy) return;
+    setEqBatchBusy(true); setEqBatchError(""); setEqBatchNotice("");
+    try {
+      const id = eqRetryBatch?.id || crypto.randomUUID();
+      const storagePath = eqRetryBatch?.storagePath || `${user.id}/${id}.json`;
+      if (!eqRetryBatch) {
+        const { error } = await supabase.from("equation_batches").insert({
+          id, submitted_by: user.id, storage_path: storagePath,
+          title: eqFileBatch.document.title,
+          source_notes: eqFileBatch.document.source_notes,
+          equation_count: eqFileBatch.document.equations.length,
+          rights_confirmed: true
+        });
+        if (error) throw error;
+        setEqRetryBatch({ id, storagePath });
+      }
+      const blob = new Blob([eqFileBatch.compactJSON], { type: "application/json" });
+      const { error: uploadError } = await supabase.storage.from(EQUATION_BUCKET)
+        .upload(storagePath, blob, { contentType: "application/json", upsert: false });
+      if (uploadError) throw new Error(`Upload failed: ${uploadError.message}. Choose Retry upload without selecting a new file.`);
+      setEqBatchNotice(`${eqFileBatch.document.equations.length} equations submitted for moderator review.`);
+      setEqFileBatch(null); setEqBatchRights(false); setEqRetryBatch(null);
+      setEqBatchRefresh((n) => n + 1);
+    } catch (error) {
+      setEqBatchError(error.message || "Could not submit equation file.");
+    } finally { setEqBatchBusy(false); }
+  }
+
+  async function copyEquationPrompt() {
+    try {
+      await navigator.clipboard.writeText(EQUATION_BATCH_PROMPT);
+      setEqBatchNotice("Equation prompt copied! Paste it into your ChatGPT Project.");
+      setEqBatchError("");
+    } catch {
+      setEqBatchError("Clipboard access is blocked. You can copy the prompt from the downloadable instructions instead.");
+    }
+  }
+
   function editRecord(id, changes) {
     setStore((prev) => ({ ...prev, records: {
       ...prev.records, [id]: { ...(prev.records[id] || {}), ...changes }
@@ -864,6 +1164,7 @@ function App() {
           <button className="btn alt" onClick={() => navigate("blocks")}>Browse by block</button>
           <button className="btn alt" onClick={() => navigate("attempts")}>Past attempts</button>
           <button className="btn alt" onClick={() => navigate("library")}>Explore question bank</button>
+          <button className="btn alt" onClick={() => navigate("equations")}>Equation reference</button>
           <button className="btn alt" onClick={() => navigate("contribute")}>Contribute a question file</button>
         </div>
       </section>
@@ -871,6 +1172,7 @@ function App() {
       <h2 className="sectionTitle">Your study snapshot</h2>
       <div className="grid4">
         <StatCard label="Approved questions loaded" value={questions.length} />
+        <StatCard label="Reviewed equations" value={equations.length} />
         <StatCard label="Answers submitted" value={attempted} />
         <StatCard label="Lifetime accuracy" value={`${percent(correctTotal, attempted)}%`} />
         <StatCard label="Completed exams" value={history.length} />
@@ -881,7 +1183,7 @@ function App() {
       </div>}
       {bankError && <div className="error" style={{ marginTop: 16 }}>{bankError}</div>}
       {batchLoadWarning && <div className="notice" style={{ marginTop: 16 }}>{batchLoadWarning}</div>}
-      {loadingBank && <p className="muted small">Loading approved questions from Supabase...</p>}
+      {loadingBank && <p className="muted small">Loading reviewed questions...</p>}
       <h2 className="sectionTitle">Study by course block</h2>
       <div className="grid">
         {blocks.length ? blocks.map((block) => {
@@ -908,7 +1210,7 @@ function App() {
         )) : <div className="panel"><p className="muted">No approved multiple-choice questions are available yet.</p></div>}
       </div>
       <div className="notice" style={{ marginTop: 18 }}>
-        Approved questions come from the Supabase database and reviewed batch files. Scores, flags, notes, and study history are stored only in this browser.
+        Approved questions come from our reviewed community library. Scores, flags, notes, and study history stay in this browser.
       </div>
     </>;
   }
@@ -989,7 +1291,7 @@ function App() {
     return <>
       <div className="spread">
         <div><h1>Build a practice exam</h1><p className="muted">Choose course blocks, include specific topics, or specify an exact subject mix.</p></div>
-        <span className="chip green">Approved Supabase questions only</span>
+        <span className="chip green">Reviewed questions only</span>
       </div>
       <section className="panel stack">
         <div className="grid2">
@@ -1105,7 +1407,7 @@ function App() {
           <p className="cardText"><b>Custom mixed exam:</b> Include topics with checkboxes and set the precise number of questions from each subject. Questions are drawn only from checked topics.</p>
           <p className="cardText"><b>Tutor mode:</b> Get explanations after checking each answer, with flags and personal notes.</p>
           <p className="cardText"><b>Timed mode:</b> Submit at the end for feedback. The timer allocates 90 seconds per question.</p>
-          <p className="cardText"><b>Privacy:</b> Your exam results, notes and progress remain in this browser; the shared questions come from Supabase.</p>
+          <p className="cardText"><b>Privacy:</b> Your exam results, notes, and progress stay in this browser; shared questions come from the reviewed library.</p>
           <div className="notice">{dueCount} question{dueCount === 1 ? " is" : "s are"} due for review.</div>
           {session && <button className="btn alt" onClick={() => navigate("exam")}>Resume unfinished session</button>}
         </section>
@@ -1378,12 +1680,12 @@ function App() {
           <button className="btn sm" onClick={() => openSavedAttempt(exam.id)}>Review answers</button>
         </div>) : <p className="muted">{history.length ? "No saved attempts in that block." : "No completed exams yet. Finish a practice exam to save your first attempt."}</p>}
       </section>
-      <p className="footNote">Stored separately for each signed-in account on this browser. The most recent {MAX_DETAILED_REVIEWS} exams retain question snapshots; up to {MAX_SAVED_EXAMS} exam summaries are kept. Older reviews may require the question to remain in Supabase. Export a backup before clearing browser data or switching devices.</p>
+      <p className="footNote">Stored separately for each signed-in account on this browser. The most recent {MAX_DETAILED_REVIEWS} exams retain question snapshots; up to {MAX_SAVED_EXAMS} exam summaries are kept. Older reviews may require the question to remain in the shared bank. Export a backup before clearing browser data or switching devices.</p>
     </>;
   }
   function Library() {
     return <>
-      <div className="spread"><div><h1>Question bank</h1><p className="muted">Browse approved database questions and moderator-approved JSON batches loaded from Supabase. Filter by block and subject.</p></div><span className="chip">{filteredLibrary.length} matches</span></div>
+      <div className="spread"><div><h1>Question bank</h1><p className="muted">Browse reviewed questions organized by block, subject, and topic.</p></div><span className="chip">{filteredLibrary.length} matches</span></div>
       <section className="panel stack">
         <div className="grid">
           <input className="search" aria-label="Search questions" placeholder="Search block, question, topic, or subject" value={librarySearch} onChange={(e) => { setLibrarySearch(e.target.value); setLibraryLimit(30); }} />
@@ -1494,6 +1796,135 @@ function App() {
     </>;
   }
 
+  function EquationReference() {
+    const display = filteredEquations.slice(0, equationLimit);
+    return <>
+      <div className="spread">
+        <div><div className="eyebrow">STUDY REFERENCE</div><h1>Equations and formulas</h1>
+          <p className="muted">Reviewed equations with explanations, variable definitions, and worked examples, organized by block and topic.</p>
+        </div>
+        <button className="btn alt" onClick={() => navigate("equation-upload")}>Contribute equations</button>
+      </div>
+      {equationError && <div className="notice" role="status">{equationError}</div>}
+      {equationLoadWarning && <div className="notice">{equationLoadWarning}</div>}
+      <section className="panel stack">
+        <div className="equationFilters">
+          <label className="field">Course block
+            <select value={equationBlock} onChange={(e) => { setEquationBlock(e.target.value); setEquationSubject("All subjects"); setEquationTopic("All topics"); setEquationLimit(30); }}>
+              <option>All blocks</option>{equationBlocks.map((name) => <option key={name} value={name}>{name}</option>)}
+            </select>
+          </label>
+          <label className="field">Subject
+            <select value={eqAvailableSubjects.includes(equationSubject) ? equationSubject : "All subjects"} onChange={(e) => { setEquationSubject(e.target.value); setEquationTopic("All topics"); setEquationLimit(30); }}>
+              <option>All subjects</option>{eqAvailableSubjects.map((name) => <option key={name} value={name}>{name}</option>)}
+            </select>
+          </label>
+          <label className="field">Topic
+            <select value={eqAvailableTopics.includes(equationTopic) ? equationTopic : "All topics"} onChange={(e) => { setEquationTopic(e.target.value); setEquationLimit(30); }}>
+              <option>All topics</option>{eqAvailableTopics.map((name) => <option key={name} value={name}>{name}</option>)}
+            </select>
+          </label>
+        </div>
+        <label className="field">Find an equation or keyword
+          <input type="search" value={equationSearch} onChange={(e) => { setEquationSearch(e.target.value); setEquationLimit(30); }} placeholder="Search titles, formulas, explanations, or variables" />
+        </label>
+        <div className="equationModeBar">
+          <span className="muted small">{filteredEquations.length} approved equation{filteredEquations.length === 1 ? "" : "s"}{loadingEquations ? " · Loading…" : ""}</span>
+          <div className="equationViewControls" aria-label="Equation formatting modes">
+            {[ ["cards","Reference cards"], ["compact","Compact view"], ["recall","Recall mode"] ].map(([key, title]) =>
+              <button className={`btn ${equationDisplay === key ? "" : "alt"} sm`} key={key} onClick={() => { setEquationDisplay(key); setEquationReveals({}); }}>{title}</button>
+            )}
+          </div>
+        </div>
+      </section>
+      {display.length ? <div className={`equationCards ${equationDisplay === "compact" ? "listView" : ""}`}>
+        {display.map((eq) => {
+          const isRecall = equationDisplay === "recall";
+          const revealed = !isRecall || !!equationReveals[eq.id];
+          return <article className="panel equationCard" key={eq.id}>
+            <div className="equationMeta"><span className="chip grey">{eq.block}</span><span className="chip grey">{eq.subject}</span><span className="muted">{eq.topic}</span></div>
+            <h2>{eq.name}</h2>
+            {revealed ? <div className="equationReadout" aria-label="Equation formula">{eq.formula}</div>
+              : <button className="btn alt" onClick={() => setEquationReveals((previous) => ({ ...previous, [eq.id]: true }))}>Reveal equation</button>}
+            {revealed && <>
+              {equationDisplay !== "compact" ? <p className="equationDescription">{eq.explanation}</p>
+                : <details><summary>Explanation</summary><p className="equationDescription">{eq.explanation}</p></details>}
+              {eq.variables?.length > 0 && <details open={equationDisplay === "cards" ? true : undefined}>
+                <summary>Variable definitions ({eq.variables.length})</summary>
+                <div className="equationVariables" style={{ marginTop: 12 }}>
+                  {eq.variables.map((item, n) => <div key={`${eq.id}:${n}`}><code>{item.symbol}</code><span>{item.meaning}</span></div>)}
+                </div>
+              </details>}
+              {eq.worked_example && <details><summary>Worked example</summary><p className="equationDescription" style={{ paddingTop: 10 }}>{eq.worked_example}</p></details>}
+            </>}
+            <div className="equationSource">Source: {eq.source_reference}</div>
+          </article>;
+        })}
+      </div> : <section className="equationEmpty">
+        {loadingEquations ? "Loading reviewed equations…" : equations.length ? "No equations match these filters." : "No approved equations have been added yet."}
+      </section>}
+      {equationLimit < filteredEquations.length && <button className="btn alt" onClick={() => setEquationLimit((n) => n + 30)}>Show more equations</button>}
+      <p className="footNote">Equation cards are educational references, not personal medical advice. Check units and assumptions when applying a formula.</p>
+    </>;
+  }
+
+  function UploadEquations() {
+    return <>
+      <div className="spread"><div><div className="eyebrow">COMMUNITY CONTRIBUTIONS</div><h1>Upload an equation reference file</h1>
+        <p className="muted">Use your own ChatGPT Project to generate original formula cards from permitted course materials, then submit a single small JSON file for review.</p>
+      </div><span className="chip grey">Reviewed before publishing</span></div>
+      <div className="grid" style={{ marginTop: 12 }}>
+        <section className="panel stack"><span className="chip grey">1 · PREPARE</span><h2 className="cardTitle">Use permitted materials</h2>
+          <p className="cardText">Use source materials you may lawfully use. Do not upload protected exam content, confidential documents, patient data, or copied textbook explanations.</p>
+        </section>
+        <section className="panel stack"><span className="chip grey">2 · GENERATE</span><h2 className="cardTitle">Copy the equation prompt</h2>
+          <p className="cardText">Ask ChatGPT to prepare new, accurate formula explanations and variable definitions, organized by block and topic.</p>
+          <button className="btn alt" onClick={copyEquationPrompt}>Copy ChatGPT equation prompt</button>
+        </section>
+        <section className="panel stack"><span className="chip grey">3 · SUBMIT</span><h2 className="cardTitle">Upload one JSON file</h2>
+          <p className="cardText">A moderator checks the complete batch before its equations appear in the shared reference library.</p>
+        </section>
+      </div>
+      <section className="panel stack" style={{ marginTop: 16 }}>
+        <div className="spread"><h2 className="cardTitle">Submit your equations</h2><span className="chip grey">JSON · Up to 50 equations · 512 KB</span></div>
+        <label className="field">Choose FreeMedTrain_equations.json
+          <input type="file" accept=".json,application/json" onChange={selectEquationFile} disabled={eqBatchBusy}/>
+        </label>
+        {eqFileBatch && <div className="notice">
+          <b>{eqFileBatch.document.title}</b> · {eqFileBatch.document.equations.length} entries · {Math.round(eqFileBatch.sizeBytes / 1024)} KB
+          <div className="tagRow" style={{ marginTop: 10 }}>
+            {[...new Set(eqFileBatch.document.equations.map((eq) => eq.block))].sort(sortBlocks).map((name) => <span className="chip grey" key={name}>{name}</span>)}
+            {Object.entries(eqFileBatch.counts).map(([name, count]) => <span className="chip" key={name}>{name}: {count}</span>)}
+          </div>
+          <p className="small muted" style={{ marginBottom: 0 }}>The format has passed validation; formula correctness and reuse rights still require review.</p>
+        </div>}
+        <label className="row" style={{ alignItems: "flex-start", fontSize: 13 }}>
+          <input type="checkbox" checked={eqBatchRights} onChange={(e) => setEqBatchRights(e.target.checked)} disabled={!eqFileBatch || eqBatchBusy}/>
+          <span>I confirm these formulas and original explanations are medically checked, properly sourced, permitted for sharing, and contain no copied protected explanations, confidential exam content, or identifying patient data.</span>
+        </label>
+        <div className="row">
+          <button className="btn" disabled={!eqFileBatch || !eqBatchRights || eqBatchBusy} onClick={submitEquationBatch}>
+            {eqBatchBusy ? "Uploading…" : eqRetryBatch ? "Retry upload" : "Submit equation batch for review"}
+          </button>
+          <span className="muted small">Submitted references are not visible until approved.</span>
+        </div>
+        {eqBatchError && <p className="error" role="alert">{eqBatchError}</p>}
+        {eqBatchNotice && <p className="success" role="status">{eqBatchNotice}</p>}
+      </section>
+      <section className="panel stack" style={{ marginTop: 16 }}>
+        <div className="spread"><h2 className="cardTitle">My equation submissions</h2>
+          <button className="btn alt sm" onClick={() => setEqBatchRefresh((n) => n + 1)}>Refresh status</button>
+        </div>
+        {eqListError && <div className="notice" role="alert">{eqListError}</div>}
+        {eqMyBatches.map((batch) => <div className="listItem" key={batch.id}>
+          <div><b>{batch.title}</b><div className="small muted">{batch.equation_count} equations · {dateLabel(batch.submitted_at)} · {batch.id}</div></div>
+          <span className={`chip ${batch.status === "approved" ? "green" : "grey"}`}>{batch.status}</span>
+        </div>)}
+        {!eqMyBatches.length && !eqListError && <p className="muted small">No equation batches submitted yet.</p>}
+      </section>
+    </>;
+  }
+
   function Progress() {
     const grouped = subjects.map((name) => {
       const group = questions.filter((q) => q.subject === name);
@@ -1564,7 +1995,7 @@ function App() {
       <section className="panel" style={{ marginTop: 14 }}>
         <h2 className="cardTitle">Data controls</h2>
         <div className="row">
-          <button className="btn alt" onClick={() => setRefreshIndex((n) => n + 1)}>Refresh Supabase question bank</button>
+          <button className="btn alt" onClick={() => { setRefreshIndex((n) => n + 1); setEquationRefresh((n) => n + 1); }}>Refresh shared question bank</button>
           <button className="btn danger" onClick={() => {
             if (window.confirm("Delete all FreeMedTrain progress and notes stored in this browser?")) {
               setStore((prev) => ({ ...EMPTY_STORE, ownerId: prev.ownerId, displayName: prev.displayName }));
@@ -1572,28 +2003,91 @@ function App() {
             }
           }}>Reset local study progress</button>
         </div>
-        <p className="footNote">Your account and approved questions remain in Supabase. Detailed reviews and scores are stored only in this browser; export backups before switching devices or clearing browser storage.</p>
+        <p className="footNote">Your account and shared reference material remain available. Detailed reviews and scores stay in this browser; export backups before switching devices or clearing browser storage.</p>
         {localSaveWarning && <p className="error" role="alert">{localSaveWarning}</p>}
       </section>
     </>;
   }
 
-  return <><style>{CSS}</style><div className={`shell ${page === "exam" && session ? "examShell" : ""}`}>
+  function StudySidebar() {
+    const sections = [
+      { title: "YOUR STUDY SPACE", links: [
+        ["dashboard", "Dashboard", "01", null],
+        ["practice", "Build exam", "02", null],
+        ["blocks", "Browse by block", "03", blocks.length],
+        ["library", "Question bank", "04", questions.length],
+        ["equations", "Equation reference", "05", equations.length],
+        ["attempts", "Past attempts", "06", history.length],
+        ["progress", "Progress", "07", null]
+      ] },
+      { title: "CONTRIBUTE & SETTINGS", links: [
+        ["contribute", "Upload questions", "08", null],
+        ["equation-upload", "Upload equations", "09", null],
+        ["backup", "Settings & backup", "10", null]
+      ] }
+    ];
+    return <aside className="studySidebar" aria-label="Study sidebar">
+      {sections.map((section) => <React.Fragment key={section.title}>
+        <h2 className="sideTitle">{section.title}</h2>
+        <nav className="sideMenu" aria-label={section.title}>
+          {section.links.map(([key, title, number, count]) => <button key={key} className={page === key ? "active" : ""}
+            onClick={() => navigate(key)} aria-current={page === key ? "page" : undefined}>
+            <span className="sideNo">{number}</span><span>{title}</span>
+            {count != null && <span className="sideCount">{count}</span>}
+          </button>)}
+        </nav>
+      </React.Fragment>)}
+      <div className="sideMap">
+        <h2 className="sideTitle">YOUR COURSE MAP</h2>
+        {allMapBlocks.map((block) => {
+          const blockQuestions = questions.filter((q) => q.block === block);
+          const blockEquations = equations.filter((eq) => eq.block === block);
+          const localSubjects = [...new Set([...blockQuestions.map((q) => q.subject), ...blockEquations.map((eq) => eq.subject)])].sort();
+          return <details key={block}>
+            <summary><span>{block}</span><small>{blockQuestions.length} Q · {blockEquations.length} Eq</small></summary>
+            <div className="sideMapActions">
+              <button onClick={() => { setLibraryBlock(block); setLibrarySubject("All subjects"); setLibrarySearch(""); navigate("library"); }}>All questions</button>
+              <button onClick={() => { setEquationBlock(block); setEquationSubject("All subjects"); setEquationTopic("All topics"); setEquationSearch(""); navigate("equations"); }}>All equations</button>
+            </div>
+            {localSubjects.map((name) => {
+              const qs = blockQuestions.filter((q) => q.subject === name);
+              const eqs = blockEquations.filter((eq) => eq.subject === name);
+              const topics = [...new Set([...qs.map((q) => q.topic), ...eqs.map((eq) => eq.topic)])].sort().slice(0, 12);
+              return <details key={name}>
+                <summary><span>{name}</span><small>{qs.length + eqs.length}</small></summary>
+                <div className="sideMapActions">
+                  {topics.map((topic) => <button key={topic} onClick={() => {
+                    if (qs.some((q) => q.topic === topic)) {
+                      setLibraryBlock(block); setLibrarySubject(name); setLibrarySearch(topic); navigate("library");
+                    } else {
+                      setEquationBlock(block); setEquationSubject(name); setEquationTopic(topic); setEquationSearch(""); navigate("equations");
+                    }
+                  }}>{topic}</button>)}
+                </div>
+              </details>;
+            })}
+          </details>;
+        })}
+        {!allMapBlocks.length && <p className="muted small" style={{ padding: "0 10px" }}>Course blocks appear as reviewed material is added.</p>}
+      </div>
+      <div className="sidePrivacy">Your study results and notes stay in this browser. Export a backup before changing devices.</div>
+    </aside>;
+  }
+
+  return <><style>{CSS}</style><div className={`shell ${page === "exam" && session ? "examShell" : user && localReady ? "workspaceShell" : ""}`}>
     {!(page === "exam" && session) && <header className="top">
       <div className="brand"><span className="brandIcon">✳</span>FreeMedTrain</div>
-      {user && <><nav className="nav" aria-label="Main navigation">
-        {[ ["dashboard","Dashboard"], ["practice","Practice"], ["blocks","By Block"], ["library","Question Bank"], ["attempts","Past Attempts"], ["contribute","Contribute"], ["progress","Progress"], ["backup","Backup"] ].map(([key,label]) => <button key={key} className={page === key ? "active" : ""} onClick={() => navigate(key)}>{label}</button>)}
-      </nav><span className="userChip">{displayName}</span></>}
+      {user && <span className="userChip">{displayName}</span>}
     </header>}
     {checking ? <section className="panel">Checking your session...</section> : !user ? <>
       <section className="panel hero"><div className="eyebrow">FREE · OPEN SOURCE · COMMUNITY POWERED</div><h1>Medical education, accessible to everyone.</h1><p>Practice approved clinical and foundational questions, revisit weak areas, and contribute to an independent learning community.</p></section>
       <section className="panel authCard stack">
         <h2 className="cardTitle">{authMode === "signin" ? "Sign in to FreeMedTrain" : "Create your free account"}</h2>
-        <p className="cardText">The question bank is available only to signed-in students.</p>
+        <p className="cardText">The question bank and equation library are available to signed-in students.</p>
         <form onSubmit={submitAuth} className="stack">
           <label className="field">Email address<input type="email" required autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} /></label>
           <label className="field">Password<input type="password" required minLength={authMode === "signup" ? 12 : undefined} autoComplete={authMode === "signup" ? "new-password" : "current-password"} value={password} onChange={(e) => setPassword(e.target.value)} /></label>
-          {authMode === "signup" && <p className="small muted">Use 12+ characters and the complexity rules configured in Supabase.</p>}
+          {authMode === "signup" && <p className="small muted">Use a password of at least 12 characters, including the required character types.</p>}
           <button className="btn full" type="submit" disabled={authBusy}>{authBusy ? "Processing..." : authMode === "signin" ? "Sign in" : "Create account"}</button>
         </form>
         <button className="btn alt full" onClick={() => { setAuthMode(authMode === "signin" ? "signup" : "signin"); setAuthError(""); setAuthNotice(""); setPassword(""); }}>
@@ -1602,23 +2096,30 @@ function App() {
         {authError && <div role="alert" className="error">{authError}</div>}
         {authNotice && <div role="status" className="success">{authNotice}</div>}
       </section>
-    </> : !localReady ? <section className="panel">Loading your study workspace...</section> : <main className={page === "exam" && session ? "examMain" : "stack"}>
-      {!(page === "exam" && session) && <div className="spread">
-        <span className="small muted">Signed in as {user.email}</span>
-        <button className="btn alt sm" onClick={signOut}>Sign out</button>
+    </> : !localReady ? <section className="panel">Loading your study workspace...</section>
+      : page === "exam" && session ? <main className="examMain">{Exam()}</main>
+      : <div className="studyLayout">
+        {StudySidebar()}
+        <main className="workspaceContent">
+          <div className="spread topLine">
+            <span className="small muted">Signed in as {user.email}</span>
+            <button className="btn alt sm" onClick={signOut}>Sign out</button>
+          </div>
+          {page === "dashboard" && Dashboard()}
+          {page === "practice" && PracticeSetup()}
+          {page === "blocks" && BlockBrowser()}
+          {page === "attempts" && PastAttempts()}
+          {page === "exam" && Exam()}
+          {page === "results" && Results()}
+          {page === "library" && Library()}
+          {page === "equations" && EquationReference()}
+          {page === "equation-upload" && UploadEquations()}
+          {page === "contribute" && Contribute()}
+          {page === "progress" && Progress()}
+          {page === "backup" && Backup()}
+        </main>
       </div>}
-      {page === "dashboard" && Dashboard()}
-      {page === "practice" && PracticeSetup()}
-      {page === "blocks" && BlockBrowser()}
-      {page === "attempts" && PastAttempts()}
-      {page === "exam" && Exam()}
-      {page === "results" && Results()}
-      {page === "library" && Library()}
-      {page === "contribute" && Contribute()}
-      {page === "progress" && Progress()}
-      {page === "backup" && Backup()}
-    </main>}
-    {!(page === "exam" && session) && <footer className="footer">FreeMedTrain is an independent medical education project. Approved practice questions are retrieved from Supabase database and Storage. Not affiliated with USMLE, NBME, or NBOME; not a substitute for clinical guidance.</footer>}
+    {!(page === "exam" && session) && <footer className="footer">FreeMedTrain is an independent educational project. All community reference material is reviewed before publication. Not affiliated with USMLE, NBME, or NBOME; not a substitute for clinical guidance.</footer>}
   </div></>;
 }
 
