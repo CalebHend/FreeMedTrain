@@ -51,6 +51,17 @@ function sortBlocks(a, b) {
 }
 function subjectTopicKey(subject, topic) { return JSON.stringify([subject, topic]); }
 
+// A question is "previously missed" if at least one completed, graded answer was incorrect,
+// even when the student later answered it correctly. Unanswered or unfinished items do not count.
+function matchesAttemptFilter(question, records, filter) {
+  const record = records[question.id] || {};
+  const attempts = Math.max(0, Number(record.attempts) || 0);
+  const right = Math.max(0, Number(record.right) || 0);
+  if (filter === "missed") return attempts > 0 && right < attempts;
+  if (filter === "unattempted") return attempts === 0;
+  return true;
+}
+
 // Exact subject quotas: each subject draws only from the topics the student checked.
 // All picks are randomized, then mixed into a single exam with no duplicates.
 function selectBalancedIds(plan) {
@@ -483,6 +494,9 @@ function App() {
   const [librarySearch, setLibrarySearch] = useState("");
   const [librarySubject, setLibrarySubject] = useState("All subjects");
   const [libraryBlock, setLibraryBlock] = useState("All blocks");
+  const [libraryAttemptFilter, setLibraryAttemptFilter] = useState("all");
+  const [practiceAttemptFilter, setPracticeAttemptFilter] = useState("all");
+  const [blockBrowseAttemptFilter, setBlockBrowseAttemptFilter] = useState("all");
   const [librarySort, setLibrarySort] = useState("block");
   const [blockBrowseSort, setBlockBrowseSort] = useState("name");
   const [blockBrowseSearch, setBlockBrowseSearch] = useState("");
@@ -555,6 +569,9 @@ function App() {
     setMixedTopicEnabled({});
     setLibrarySubject("All subjects");
     setLibraryBlock("All blocks");
+    setLibraryAttemptFilter("all");
+    setPracticeAttemptFilter("all");
+    setBlockBrowseAttemptFilter("all");
     setViewedAttemptId(null);
     setLocalSaveWarning("");
     setFileBatch(null);
@@ -819,20 +836,22 @@ function App() {
   const blocks = useMemo(() => [...new Set(questions.map((q) => q.block || "Unassigned"))].sort(sortBlocks), [questions]);
   const blockQuestions = useMemo(() => selectedBlock === "All blocks"
     ? questions : questions.filter((q) => (q.block || "Unassigned") === selectedBlock), [questions, selectedBlock]);
+  const practiceQuestions = useMemo(() => blockQuestions.filter((q) => matchesAttemptFilter(q, records, practiceAttemptFilter)),
+    [blockQuestions, records, practiceAttemptFilter]);
   const scopedSubjects = useMemo(() => [...new Set(blockQuestions.map((q) => q.subject))].sort(), [blockQuestions]);
   const mixSubjectStats = useMemo(() => scopedSubjects.map((name) => {
     const topicMap = new Map();
-    blockQuestions.filter((q) => q.subject === name).forEach((q) => {
+    practiceQuestions.filter((q) => q.subject === name).forEach((q) => {
       topicMap.set(q.topic, (topicMap.get(q.topic) || 0) + 1);
     });
     return { subject: name, topics: [...topicMap].map(([topic, count]) => ({ topic, count }))
       .sort((a, b) => a.topic.localeCompare(b.topic)) };
-  }), [scopedSubjects, blockQuestions]);
+  }).filter((entry) => entry.topics.length > 0), [scopedSubjects, practiceQuestions]);
   const mixedPlans = mixSubjectStats.filter(({ subject: name }) =>
     Object.prototype.hasOwnProperty.call(mixedCounts, name)).map(({ subject: name, topics }) => {
     const eligibleTopics = new Set(topics.filter(({ topic }) =>
       mixedTopicEnabled[subjectTopicKey(name, topic)] !== false).map(({ topic }) => topic));
-    const pool = blockQuestions.filter((q) => q.subject === name && eligibleTopics.has(q.topic));
+    const pool = practiceQuestions.filter((q) => q.subject === name && eligibleTopics.has(q.topic));
     const rawCount = String(mixedCounts[name]);
     const requested = Number(rawCount);
     const validCount = /^\d+$/.test(rawCount) && requested >= 1 && requested <= 100;
@@ -847,12 +866,12 @@ function App() {
   const correctTotal = Object.values(records).reduce((n, r) => n + (Number(r.right) || 0), 0);
   const dueCount = Object.values(records).filter((r) => r.dueAt && r.dueAt <= Date.now()).length;
   const studyCount = Object.values(records).filter((r) => r.attempts > 0).length;
-  const available = subject === "All subjects" ? blockQuestions : blockQuestions.filter((q) => q.subject === subject);
+  const available = subject === "All subjects" ? practiceQuestions : practiceQuestions.filter((q) => q.subject === subject);
   const filteredLibrary = questions.filter((q) => {
     const matchesBlock = libraryBlock === "All blocks" || (q.block || "Unassigned") === libraryBlock;
     const matchesSubject = librarySubject === "All subjects" || q.subject === librarySubject;
     const term = librarySearch.trim().toLowerCase();
-    return matchesBlock && matchesSubject && (!term ||
+    return matchesBlock && matchesSubject && matchesAttemptFilter(q, records, libraryAttemptFilter) && (!term ||
       `${q.question_text} ${q.block || "Unassigned"} ${q.subject} ${q.topic}`.toLowerCase().includes(term));
   }).sort((a, b) => {
     if (librarySort === "newest") return (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0);
@@ -1216,13 +1235,15 @@ function App() {
   }
   function BlockBrowser() {
     const groups = blocks.map((block) => {
-      const pool = questions.filter((q) => (q.block || "Unassigned") === block);
+      const pool = questions.filter((q) => (q.block || "Unassigned") === block &&
+        matchesAttemptFilter(q, records, blockBrowseAttemptFilter));
       const groupedSubjects = [...new Set(pool.map((q) => q.subject))].sort();
       const seen = pool.filter((q) => (records[q.id]?.attempts || 0) > 0).length;
       const attempts = pool.reduce((sum, q) => sum + (records[q.id]?.attempts || 0), 0);
       const correct = pool.reduce((sum, q) => sum + (records[q.id]?.right || 0), 0);
       return { block, pool, groupedSubjects, seen, attempts, correct };
     }).filter((g) => {
+      if (!g.pool.length) return false;
       const term = blockBrowseSearch.trim().toLowerCase();
       return !term || g.block.toLowerCase().includes(term) || g.groupedSubjects.some((name) => name.toLowerCase().includes(term)) ||
         g.pool.some((q) => q.topic.toLowerCase().includes(term));
@@ -1232,9 +1253,16 @@ function App() {
         ? (b.attempts ? b.correct / b.attempts : -1) - (a.attempts ? a.correct / a.attempts : -1) || sortBlocks(a.block, b.block)
         : sortBlocks(a.block, b.block));
     return <>
-      <div className="spread"><div><h1>Browse by block</h1><p className="muted">Find approved questions by course block, then explore each subject and topic.</p></div><span className="chip green">{blocks.length} blocks</span></div>
+      <div className="spread"><div><h1>Browse by block</h1><p className="muted">Find approved questions by course block, then explore each subject and topic.</p></div><span className="chip green">{groups.length} matching blocks</span></div>
       <section className="panel stack">
         <div className="grid2">
+          <label className="field">Question history
+            <select value={blockBrowseAttemptFilter} onChange={(e) => setBlockBrowseAttemptFilter(e.target.value)}>
+              <option value="all">All questions</option>
+              <option value="missed">Previously missed (ever incorrect)</option>
+              <option value="unattempted">Never attempted</option>
+            </select>
+          </label>
           <label className="field">Find a block or topic
             <input value={blockBrowseSearch} onChange={(e) => setBlockBrowseSearch(e.target.value)} placeholder="Search blocks, subjects, topics"/>
           </label>
@@ -1254,8 +1282,8 @@ function App() {
           <div className="progress" title={`${seen} / ${pool.length} studied`}><span style={{ width: `${percent(seen, pool.length)}%` }}/></div>
           <div className="tagRow">{groupedSubjects.map((name) => <span className="chip grey" key={name}>{name}</span>)}</div>
           <div className="row">
-            <button className="btn sm" onClick={() => { setSelectedBlock(block); setSubject("All subjects"); navigate("practice"); }}>Build exam</button>
-            <button className="btn alt sm" onClick={() => { setLibraryBlock(block); setLibrarySubject("All subjects"); setLibrarySearch(""); setLibrarySort("block"); navigate("library"); }}>View questions</button>
+            <button className="btn sm" onClick={() => { setSelectedBlock(block); setSubject("All subjects"); setPracticeAttemptFilter(blockBrowseAttemptFilter); navigate("practice"); }}>Build exam</button>
+            <button className="btn alt sm" onClick={() => { setLibraryBlock(block); setLibrarySubject("All subjects"); setLibraryAttemptFilter(blockBrowseAttemptFilter); setLibrarySearch(""); setLibrarySort("block"); navigate("library"); }}>View questions</button>
             <button className="btn alt sm" onClick={() => setExpandedBrowseBlock(expandedBrowseBlock === block ? null : block)}>{expandedBrowseBlock === block ? "Hide topics" : "Show topics"}</button>
           </div>
           {expandedBrowseBlock === block && <div className="stack" style={{ borderTop: "1px solid #e6eaf1", paddingTop: 12 }}>
@@ -1263,12 +1291,12 @@ function App() {
               <b style={{ fontSize: 13 }}>{name}</b>
               {[...new Set(pool.filter((q) => q.subject === name).map((q) => q.topic))].sort().map((topic) => <div className="spread" key={topic} style={{ paddingTop: 5 }}>
                 <span className="small muted">{topic} ({pool.filter((q) => q.subject === name && q.topic === topic).length})</span>
-                <button className="btn alt sm" onClick={() => { setLibraryBlock(block); setLibrarySubject(name); setLibrarySearch(topic); navigate("library"); }}>Open</button>
+                <button className="btn alt sm" onClick={() => { setLibraryBlock(block); setLibrarySubject(name); setLibraryAttemptFilter(blockBrowseAttemptFilter); setLibrarySearch(topic); navigate("library"); }}>Open</button>
               </div>)}
             </div>)}
           </div>}
         </section>)}
-        {!groups.length && <section className="panel"><p className="muted">No approved blocks match your search.</p></section>}
+        {!groups.length && <section className="panel"><p className="muted">No questions match your block, search, and history filters.</p></section>}
       </div>
       <p className="footNote">Older questions without a course-block label appear under Unassigned.</p>
     </>;
@@ -1308,6 +1336,14 @@ function App() {
             </select>
           </label>
         </div>
+        <label className="field" style={{ maxWidth: 420 }}>Question history
+          <select value={practiceAttemptFilter} onChange={(e) => setPracticeAttemptFilter(e.target.value)}>
+            <option value="all">All questions</option>
+            <option value="missed">Previously missed (ever incorrect)</option>
+            <option value="unattempted">Never attempted</option>
+          </select>
+          <span className="small muted">{practiceQuestions.length} questions match your block and attempt history. This filter applies to quick and custom mixed exams.</span>
+        </label>
         <div className="row" role="group" aria-label="Exam builder type">
           <button type="button" className={`btn ${examBuildMode === "quick" ? "" : "alt"}`} onClick={() => setExamBuildMode("quick")}>Quick exam</button>
           <button type="button" className={`btn ${examBuildMode === "mixed" ? "" : "alt"}`} onClick={() => setExamBuildMode("mixed")}>Custom mixed exam</button>
@@ -1328,12 +1364,12 @@ function App() {
                 {[5, 10, 20, 40].map((n) => <option key={n} value={n}>{n} questions</option>)}
               </select>
             </label>
-            <p className="muted small">{available.length} approved question{available.length === 1 ? "" : "s"} match your block and subject. If fewer than requested are available, a quick exam uses those available.</p>
+            <p className="muted small">{available.length} approved question{available.length === 1 ? "" : "s"} match your block, subject, and attempt-history filters. If fewer than requested are available, a quick exam uses those available.</p>
             <button className="btn full" disabled={!available.length || loadingBank} onClick={() => startSession()}>Start quick exam</button>
           </> : <>
             <h2 className="cardTitle">Build a balanced mixed exam</h2>
             <p className="cardText">Check subjects and the topics you want. Enter the exact number of questions from each subject, such as <b>6 Anatomy + 5 Pathology</b>. Topic selections limit where those questions can come from.</p>
-            {!mixSubjectStats.length && <div className="notice">No approved questions match this course block. Try All blocks or another block.</div>}
+            {!mixSubjectStats.length && <div className="notice">No approved questions match your block and attempt-history filter. Try All questions, another block, or a different history filter.</div>}
             {mixSubjectStats.map(({ subject: name, topics }) => {
               const enabled = Object.prototype.hasOwnProperty.call(mixedCounts, name);
               const plan = mixedPlans.find((p) => p.subject === name);
@@ -1687,7 +1723,7 @@ function App() {
     return <>
       <div className="spread"><div><h1>Question bank</h1><p className="muted">Browse reviewed questions organized by block, subject, and topic.</p></div><span className="chip">{filteredLibrary.length} matches</span></div>
       <section className="panel stack">
-        <div className="grid">
+        <div className="grid4">
           <input className="search" aria-label="Search questions" placeholder="Search block, question, topic, or subject" value={librarySearch} onChange={(e) => { setLibrarySearch(e.target.value); setLibraryLimit(30); }} />
           <select className="search" aria-label="Course block" value={libraryBlock} onChange={(e) => { setLibraryBlock(e.target.value); setLibraryLimit(30); }}>
             <option value="All blocks">All blocks</option>{blocks.map((block) => <option key={block} value={block}>{block}</option>)}
@@ -1695,6 +1731,13 @@ function App() {
           <select className="search" aria-label="Subject" value={librarySubject} onChange={(e) => { setLibrarySubject(e.target.value); setLibraryLimit(30); }}>
             <option value="All subjects">All subjects</option>{subjects.map((name) => <option key={name} value={name}>{name}</option>)}
           </select>
+          <label className="field">Question history
+            <select value={libraryAttemptFilter} onChange={(e) => { setLibraryAttemptFilter(e.target.value); setLibraryLimit(30); }}>
+              <option value="all">All questions</option>
+              <option value="missed">Previously missed (ever incorrect)</option>
+              <option value="unattempted">Never attempted</option>
+            </select>
+          </label>
         </div>
         <label className="field" style={{ maxWidth: 290 }}>Sort questions by
           <select value={librarySort} onChange={(e) => { setLibrarySort(e.target.value); setLibraryLimit(30); }}>
@@ -1705,10 +1748,10 @@ function App() {
           </select>
         </label>
         {filteredLibrary.slice(0, libraryLimit).map((q) => <div className="listItem" key={q.id}>
-          <div style={{ flex: 1 }}><div className="small muted">{q.block || "Unassigned"} · {q.subject} · {q.topic} {records[q.id]?.lastCorrect === false && " · Previously missed"}</div><p><b>{q.question_text}</b></p></div>
+          <div style={{ flex: 1 }}><div className="small muted">{q.block || "Unassigned"} · {q.subject} · {q.topic} {matchesAttemptFilter(q, records, "missed") && " · Previously missed"}</div><p><b>{q.question_text}</b></p></div>
           <button className="btn alt sm" onClick={() => startSession([q.id], "tutor")}>Practice</button>
         </div>)}
-        {!filteredLibrary.length && <p className="muted">No matching approved questions.</p>}
+        {!filteredLibrary.length && <p className="muted">No questions match these filters. Try All questions or broaden your block, subject, or search.</p>}
         {libraryLimit < filteredLibrary.length && <button className="btn alt" onClick={() => setLibraryLimit((n) => n + 30)}>Show more</button>}
         {limitReached && <p className="notice">Showing only the first {MAX_LOADED_QUESTIONS} approved questions. Server-side pagination will be added when the bank grows.</p>}
       </section>
