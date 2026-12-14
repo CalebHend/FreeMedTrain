@@ -4,6 +4,7 @@ import { supabase } from "./lib/supabase";
 
 // FreeMedTrain: all questions come from Supabase. No questions are embedded here.
 // Student history, notes, and preferences are stored only in this browser.
+// Browse by block and past-attempt review make no additional Supabase writes.
 const STORAGE_PREFIX = "freemedtrain:student:v1:";
 const PAGE_SIZE = 200;
 const MAX_LOADED_QUESTIONS = 1000; // Initial safety limit; add server-side pagination as the bank grows.
@@ -15,12 +16,50 @@ const BATCH_BUCKET = "question-batches";
 const MAX_BATCH_QUESTIONS = 50;
 const MAX_BATCH_BYTES = 512 * 1024;
 const MAX_APPROVED_BATCHES = 30;
-const CHATGPT_BATCH_PROMPT = "You are helping me contribute original, high-quality medical education questions to FreeMedTrain, a free community study platform.\n\nSOURCE RULES\n- Use only materials I have uploaded to this ChatGPT Project and specifically authorized for this purpose. If a fact is not supported by the material, do not invent it. You may indicate a limitation rather than guessing.\n- Do not reproduce copyrighted textbook passages, commercial question-bank questions, instructor exam questions, recalled USMLE/COMLEX questions, or illustrations. Create original questions in your own wording.\n- Do not include any patient-identifying information. Never use confidential exam content.\n- Use the lecture or document names as source_reference, but do not invent page numbers, citations, or other sources.\n- Prefer clinically meaningful vignettes and explanations. Use accurate and plausible distractors. One unambiguously correct answer per question.\n- Avoid duplicates, ambiguous wording, trick questions, and unsupported clinical claims.\n\nTASK\nPrepare 25 original, single-best-answer multiple-choice questions based on the materials in this Project (or a smaller number if coverage is insufficient). Aim for 4 or 5 answer choices per question and vary the position of the correct answer. The medical material must be checked for accuracy; if you are unsure, omit that concept. Organize questions by their actual subjects and topics.\n\nOUTPUT FORMAT (STRICT)\nCreate a downloadable UTF-8 JSON file named FreeMedTrain_questions.json. Do not use Markdown code fences or add explanation outside the file. The JSON must be one object with these keys:\n\nschema_version: the number 1\ntitle: short title of the contribution, maximum 120 characters\nsource_notes: short summary of allowed source documents, maximum 500 characters\nquestions: an array of up to 50 question objects\n\nEach question object must contain exactly these keys:\nsubject: discipline such as Anatomy, Physiology, Pathology, Pharmacology\ntopic: narrow topic name\nquestion_type: \"multiple_choice\"\nquestion_text: original question stem or clinical vignette\nanswer_choices: array of 4 or 5 distinct answer strings, no A/B/C/D letters\ncorrect_choice_index: zero-based integer index of the correct answer (0 means first choice)\nexplanation: clear clinical/biological rationale and why key distractors are wrong\nsource_reference: specific uploaded lecture/file name(s) actually used\n\nUse standard JSON string syntax with double quotes. Never put the correct answer or answer index inside question_text. Every question must be independently answerable. Verify the answer index points to the intended choice. Ensure the finished JSON parses successfully. If you cannot create a downloadable file, output the raw JSON alone so I can save it with a .json extension. Do not copy any lectures into the JSON file.";
+const MAX_SAVED_EXAMS = 50; // Scores and answer selections for the latest 50 exams.
+const MAX_DETAILED_REVIEWS = 15; // Full question snapshots for the latest 15 exams.
+
+// Keep recent detailed reviews while retaining older exam summaries and selected answers.
+// These data live only in the student's browser, not in Supabase.
+function compactAttemptHistory(items) {
+  return items.slice(0, MAX_SAVED_EXAMS).map((exam, index) => index < MAX_DETAILED_REVIEWS ? exam : ({
+    ...exam,
+    details: Array.isArray(exam.details) ? exam.details.map((entry) => ({ id: entry.id, selected: entry.selected })) : []
+  }));
+}
+const CHATGPT_BATCH_PROMPT = "You are creating ORIGINAL medical study questions for the FreeMedTrain community question bank, using only course material I am permitted to use and share as a source of medical facts.\n\nCOPYRIGHT AND INTEGRITY REQUIREMENTS\n- Write new questions in your own original wording and structure, even if the course materials include questions. Do NOT copy, closely paraphrase, or reconstruct instructor-written practice quizzes, professor exams, textbooks, commercial question banks, USMLE/COMLEX questions, or recalled/protected exam questions.\n- Do not include assessment items supplied in confidence, patient-identifying details, or materials whose use violates course or institution rules.\n- Reference permitted lecture/document names as sources for concepts only, without inventing citations or page numbers. Do not reproduce lengthy source passages.\n- AI-assisted output is NOT automatically copyright-safe. Check that every question is independently written, medically accurate, and permissible to share. If sources are insufficient, generate fewer questions.\n\nTASK\nCreate up to 25 high-quality, ORIGINAL single-best-answer multiple-choice practice questions, based on the permitted study materials in this ChatGPT Project. Group each item by its medical SUBJECT (e.g. Anatomy, Pathology, Physiology), TOPIC (specific subject topic), and COURSE BLOCK (e.g. Block 1, Block 2, Block 3, Cardiovascular Block). If a block is not known from the materials, use \"Unassigned\"; never guess an assignment. Every question must have one defensible correct choice, plausible distractors, and a checked explanation.\n\nOUTPUT FORMAT\nReturn one downloadable UTF-8 JSON file named FreeMedTrain_questions.json, containing ONE object with:\nschema_version: number 1\ntitle: meaningful contribution title, 3 to 120 characters\nsource_notes: permitted source document summary, no more than 500 characters\nblock: common block name, or \"Unassigned\" if multiple/unknown blocks\nquestions: array of 1 to 50 objects\n\nEach object in questions must have:\nblock: course block for THIS question (e.g. \"Block 3\")\nsubject: discipline (e.g. \"Anatomy\")\ntopic: specific topic (e.g. \"Abdominal Wall\")\nquestion_type: exactly \"multiple_choice\"\nquestion_text: independently written clinical/science stem, 20 to 2000 characters\nanswer_choices: array of 4 or 5 distinct strings, with no option letters\ncorrect_choice_index: zero-based integer position of the correct choice\nexplanation: correct reasoning and main distractor distinctions, 20 to 3000 characters\nsource_reference: actual permitted lecture or file name(s)\n\nGenerate standard valid JSON using double quotes, not a Markdown code block. Do not include any study material or unrelated text in the file. Verify every answer against the exact answer_choices order, each question's block/subject/topic, originality, source support, lack of duplicates, and JSON validity before finalizing. Provide a downloadable .json file; if you cannot, provide raw JSON alone that can be saved as the file.";
+
+function normalizeBlockLabel(input) {
+  const value = typeof input === "string" ? input.trim() : "";
+  if (!value) return "Unassigned";
+  if (value.length > 80) throw new Error("Block name must be at most 80 characters.");
+  const numeric = value.match(/^(?:block[\s#:-]*)?(\d{1,3})$/i);
+  return numeric ? `Block ${Number(numeric[1])}` : value;
+}
+function sortBlocks(a, b) {
+  if (a === b) return 0;
+  if (a === "Unassigned") return 1;
+  if (b === "Unassigned") return -1;
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+}
+function subjectTopicKey(subject, topic) { return JSON.stringify([subject, topic]); }
+
+// Exact subject quotas: each subject draws only from the topics the student checked.
+// All picks are randomized, then mixed into a single exam with no duplicates.
+function selectBalancedIds(plan) {
+  return shuffle(plan.flatMap((entry) =>
+    shuffle(entry.pool).slice(0, entry.requested).map((question) => question.id)
+  ));
+}
 
 function validateQuestionBatch(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.schema_version !== 1) {
     throw new Error("Invalid FreeMedTrain JSON file: schema_version must be the number 1.");
   }
+  if (raw.block != null && typeof raw.block !== "string") {
+    throw new Error("Batch block must be a course block name (text).");
+  }
+  const batchBlock = normalizeBlockLabel(raw.block);
   const title = typeof raw.title === "string" ? raw.title.trim() : "";
   const sourceNotes = typeof raw.source_notes === "string" ? raw.source_notes.trim() : "";
   if (title.length < 3 || title.length > 120) throw new Error("Batch title must be 3 to 120 characters.");
@@ -43,6 +82,10 @@ function validateQuestionBatch(raw) {
     if (item.question_type !== "multiple_choice") {
       throw new Error(`${which}: only multiple_choice is supported for this batch format.`);
     }
+    if (item.block != null && typeof item.block !== "string") {
+      throw new Error(`${which}: block must be text.`);
+    }
+    const block = normalizeBlockLabel(item.block || batchBlock);
     const subject = field("subject", 2, 80);
     const topic = field("topic", 2, 120);
     const questionText = field("question_text", 20, 2000);
@@ -61,12 +104,13 @@ function validateQuestionBatch(raw) {
       throw new Error(`${which}: correct_choice_index must be a valid zero-based answer index.`);
     }
     return {
-      subject, topic, question_type: "multiple_choice", question_text: questionText,
+      block, subject, topic, question_type: "multiple_choice", question_text: questionText,
       answer_choices: answerChoices, correct_choice_index: answer,
       explanation, source_reference: sourceReference
     };
   });
-  const document = { schema_version: 1, title, source_notes: sourceNotes, questions };
+  // The block field is optional to support approved JSON batches already in Storage.
+  const document = { schema_version: 1, title, source_notes: sourceNotes, block: batchBlock, questions };
   const compactJSON = JSON.stringify(document);
   const sizeBytes = new Blob([compactJSON], { type: "application/json" }).size;
   if (sizeBytes > MAX_BATCH_BYTES) {
@@ -85,7 +129,7 @@ function loadLocal(userId) {
       ownerId: userId,
       displayName: typeof data.displayName === "string" ? data.displayName.slice(0, 60) : "",
       records: data.records && typeof data.records === "object" && !Array.isArray(data.records) ? data.records : {},
-      history: Array.isArray(data.history) ? data.history.slice(0, 50) : [],
+      history: Array.isArray(data.history) ? compactAttemptHistory(data.history) : [],
       session: data.session && typeof data.session === "object" ? data.session : null
     };
   } catch {
@@ -266,6 +310,14 @@ const CSS = `
 .examCalcKey.op{background:#eaf0fb;color:#294fa5}
 .examCalcKey.equals{background:#2f5ec0;color:#fff;border-color:#2f5ec0}
 .examToolsHidden{display:none}
+.mixSubject{border:1px solid #dde5f0;border-radius:12px;padding:14px;background:#fbfcff}
+.mixTopics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:9px}
+.mixTopic{display:flex;align-items:flex-start;gap:8px;font-size:13px;color:#34445e;border:1px solid #e4e9f3;border-radius:8px;background:#fff;padding:9px;cursor:pointer}
+.mixTopic input,.mixSubject input[type="checkbox"]{width:auto;flex:none;accent-color:#335ccf}
+.mixTopicCount{margin-left:auto;white-space:nowrap;color:#6f7d95;font-size:11px}
+.mixQuota{max-width:115px;margin-left:auto}
+.mixQuota input{min-width:80px}
+@media(max-width:700px){.mixTopics{grid-template-columns:1fr}}
 @media(max-width:1190px){.examWork,.examWork.noTools{grid-template-columns:215px minmax(0,1fr)}.examTools{grid-column:2;border-top:1px solid #dce5f0;border-left:0}}
 @media(max-width:760px){.examHeader{padding:12px}.examWork{display:flex;flex-direction:column}.examNavigator{order:2;border-right:0;border-top:1px solid #dae2ee}.examQuestionPane{order:1}.examTools{order:3}.examNavGrid{grid-template-columns:repeat(8,minmax(0,1fr))}.examClock{min-width:106px}.examClock strong{font-size:18px}.examQuestionBody{padding:20px 16px}.examBottomBar{padding:12px 16px}.examHeaderActions{width:100%;justify-content:space-between}}
 @media(max-width:430px){.examNavGrid{grid-template-columns:repeat(6,minmax(0,1fr))}.examBottomButtons{width:100%}.examBottomButtons .examBtn{flex:1;padding:10px 7px}.examBottomCount{width:100%}}
@@ -291,14 +343,27 @@ function App() {
   const [refreshIndex, setRefreshIndex] = useState(0);
   const [page, setPage] = useState("dashboard");
   const [subject, setSubject] = useState("All subjects");
+  const [selectedBlock, setSelectedBlock] = useState("All blocks");
+  const [examBuildMode, setExamBuildMode] = useState("quick");
+  const [mixedCounts, setMixedCounts] = useState({});
+  const [mixedTopicEnabled, setMixedTopicEnabled] = useState({});
   const [questionCount, setQuestionCount] = useState("10");
   const [examMode, setExamMode] = useState("tutor");
   const [librarySearch, setLibrarySearch] = useState("");
   const [librarySubject, setLibrarySubject] = useState("All subjects");
+  const [libraryBlock, setLibraryBlock] = useState("All blocks");
+  const [librarySort, setLibrarySort] = useState("block");
+  const [blockBrowseSort, setBlockBrowseSort] = useState("name");
+  const [blockBrowseSearch, setBlockBrowseSearch] = useState("");
+  const [expandedBrowseBlock, setExpandedBrowseBlock] = useState(null);
+  const [viewedAttemptId, setViewedAttemptId] = useState(null);
+  const [attemptFilter, setAttemptFilter] = useState("All blocks");
+  const [localSaveWarning, setLocalSaveWarning] = useState("");
   const [libraryLimit, setLibraryLimit] = useState(30);
   const [clock, setClock] = useState(Date.now());
   const [importMessage, setImportMessage] = useState("");
   const [fileBatch, setFileBatch] = useState(null);
+  const [batchBlockOverride, setBatchBlockOverride] = useState("");
   const [batchRights, setBatchRights] = useState(false);
   const [batchBusy, setBatchBusy] = useState(false);
   const [batchError, setBatchError] = useState("");
@@ -344,8 +409,16 @@ function App() {
     setStore(userId ? loadLocal(userId) : EMPTY_STORE);
     setPage("dashboard");
     setSubject("All subjects");
+    setSelectedBlock("All blocks");
+    setExamBuildMode("quick");
+    setMixedCounts({});
+    setMixedTopicEnabled({});
     setLibrarySubject("All subjects");
+    setLibraryBlock("All blocks");
+    setViewedAttemptId(null);
+    setLocalSaveWarning("");
     setFileBatch(null);
+    setBatchBlockOverride("");
     setBatchRights(false);
     setBatchError("");
     setBatchNotice("");
@@ -355,15 +428,34 @@ function App() {
 
   useEffect(() => {
     if (!localReady) return;
+    const key = STORAGE_PREFIX + userId;
+    const payload = {
+      displayName: store.displayName,
+      records: store.records,
+      history: compactAttemptHistory(store.history),
+      session: store.session
+    };
     try {
-      localStorage.setItem(STORAGE_PREFIX + userId, JSON.stringify({
-        displayName: store.displayName,
-        records: store.records,
-        history: store.history,
-        session: store.session
-      }));
+      localStorage.setItem(key, JSON.stringify(payload));
+      setLocalSaveWarning("");
     } catch (error) {
-      console.warn("FreeMedTrain local progress could not be saved:", error);
+      // Some browsers enforce a small localStorage quota. Try retaining exam
+      // summaries and selected answers while shedding older question snapshots.
+      let saved = false;
+      for (let keep = Math.min(MAX_DETAILED_REVIEWS, payload.history.length) - 1; keep >= 0; keep--) {
+        try {
+          const smallerHistory = payload.history.map((exam, index) => index < keep ? exam : ({
+            ...exam, details: (exam.details || []).map((entry) => ({ id: entry.id, selected: entry.selected }))
+          }));
+          localStorage.setItem(key, JSON.stringify({ ...payload, history: smallerHistory }));
+          saved = true;
+          break;
+        } catch { /* Try retaining fewer detailed reviews. */ }
+      }
+      setLocalSaveWarning(saved
+        ? "Browser storage is nearly full. Exam scores are saved, but older question snapshots may be unavailable. Export a backup from Settings."
+        : "Browser storage is full or disabled. Your newest progress may not be saved; please export a backup from Settings.");
+      console.warn("FreeMedTrain: browser storage limit reached", error);
     }
   }, [store, userId, localReady]);
 
@@ -392,7 +484,8 @@ function App() {
             Number.isInteger(q.correct_choice_index) &&
             q.correct_choice_index >= 0 && q.correct_choice_index < q.answer_choices.length
           );
-          collected.push(...valid);
+          // Individually stored legacy questions do not have a block column.
+          collected.push(...valid.map((q) => ({ ...q, block: "Unassigned" })));
           if (!data || data.length < PAGE_SIZE) break;
           if (start + PAGE_SIZE >= MAX_LOADED_QUESTIONS) setLimitReached(true);
         }
@@ -481,17 +574,49 @@ function App() {
 
   const byId = useMemo(() => new Map(questions.map((q) => [q.id, q])), [questions]);
   const subjects = useMemo(() => [...new Set(questions.map((q) => q.subject))].sort(), [questions]);
+  const blocks = useMemo(() => [...new Set(questions.map((q) => q.block || "Unassigned"))].sort(sortBlocks), [questions]);
+  const blockQuestions = useMemo(() => selectedBlock === "All blocks"
+    ? questions : questions.filter((q) => (q.block || "Unassigned") === selectedBlock), [questions, selectedBlock]);
+  const scopedSubjects = useMemo(() => [...new Set(blockQuestions.map((q) => q.subject))].sort(), [blockQuestions]);
+  const mixSubjectStats = useMemo(() => scopedSubjects.map((name) => {
+    const topicMap = new Map();
+    blockQuestions.filter((q) => q.subject === name).forEach((q) => {
+      topicMap.set(q.topic, (topicMap.get(q.topic) || 0) + 1);
+    });
+    return { subject: name, topics: [...topicMap].map(([topic, count]) => ({ topic, count }))
+      .sort((a, b) => a.topic.localeCompare(b.topic)) };
+  }), [scopedSubjects, blockQuestions]);
+  const mixedPlans = mixSubjectStats.filter(({ subject: name }) =>
+    Object.prototype.hasOwnProperty.call(mixedCounts, name)).map(({ subject: name, topics }) => {
+    const eligibleTopics = new Set(topics.filter(({ topic }) =>
+      mixedTopicEnabled[subjectTopicKey(name, topic)] !== false).map(({ topic }) => topic));
+    const pool = blockQuestions.filter((q) => q.subject === name && eligibleTopics.has(q.topic));
+    const rawCount = String(mixedCounts[name]);
+    const requested = Number(rawCount);
+    const validCount = /^\d+$/.test(rawCount) && requested >= 1 && requested <= 100;
+    return { subject: name, pool, requested, validCount };
+  });
+  const mixedTotal = mixedPlans.reduce((n, p) => n + (p.validCount ? p.requested : 0), 0);
+  const mixedReady = mixedPlans.length > 0 && mixedTotal <= 200 && mixedPlans.every((p) =>
+    p.validCount && p.pool.length >= p.requested);
   const displayName = (localReady && store.displayName.trim()) ||
     user?.user_metadata?.full_name || user?.email?.split("@")[0] || "Student";
   const attempted = Object.values(records).reduce((n, r) => n + (Number(r.attempts) || 0), 0);
   const correctTotal = Object.values(records).reduce((n, r) => n + (Number(r.right) || 0), 0);
   const dueCount = Object.values(records).filter((r) => r.dueAt && r.dueAt <= Date.now()).length;
   const studyCount = Object.values(records).filter((r) => r.attempts > 0).length;
-  const available = subject === "All subjects" ? questions : questions.filter((q) => q.subject === subject);
+  const available = subject === "All subjects" ? blockQuestions : blockQuestions.filter((q) => q.subject === subject);
   const filteredLibrary = questions.filter((q) => {
+    const matchesBlock = libraryBlock === "All blocks" || (q.block || "Unassigned") === libraryBlock;
     const matchesSubject = librarySubject === "All subjects" || q.subject === librarySubject;
     const term = librarySearch.trim().toLowerCase();
-    return matchesSubject && (!term || `${q.question_text} ${q.subject} ${q.topic}`.toLowerCase().includes(term));
+    return matchesBlock && matchesSubject && (!term ||
+      `${q.question_text} ${q.block || "Unassigned"} ${q.subject} ${q.topic}`.toLowerCase().includes(term));
+  }).sort((a, b) => {
+    if (librarySort === "newest") return (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0);
+    if (librarySort === "subject") return a.subject.localeCompare(b.subject) || sortBlocks(a.block || "Unassigned", b.block || "Unassigned") || a.topic.localeCompare(b.topic);
+    if (librarySort === "topic") return a.topic.localeCompare(b.topic) || a.subject.localeCompare(b.subject);
+    return sortBlocks(a.block || "Unassigned", b.block || "Unassigned") || a.subject.localeCompare(b.subject) || a.topic.localeCompare(b.topic);
   });
 
   async function submitAuth(event) {
@@ -522,10 +647,15 @@ function App() {
     else { setUser(null); setPage("dashboard"); }
   }
   function navigate(next) { setPage(next); setLibraryLimit(30); setImportMessage(""); }
+  function openSavedAttempt(id) {
+    setViewedAttemptId(id);
+    navigate("results");
+  }
 
   async function selectQuestionFile(event) {
     const file = event.target.files?.[0];
     setBatchError(""); setBatchNotice(""); setBatchRights(false); setRetryBatch(null); setFileBatch(null);
+    setBatchBlockOverride("");
     if (!file) return;
     if (file.size > MAX_BATCH_BYTES) {
       setBatchError("File is too large; FreeMedTrain accepts a maximum of 512 KB per JSON file.");
@@ -545,6 +675,14 @@ function App() {
     setBatchError("");
     setBatchNotice("");
     try {
+      // Optional upload override lets students label an older JSON file's block
+      // without changing their ChatGPT file. It changes every question in this batch.
+      const uploaded = batchBlockOverride.trim()
+        ? validateQuestionBatch({
+          ...fileBatch.document,
+          block: batchBlockOverride,
+          questions: fileBatch.document.questions.map((q) => ({ ...q, block: batchBlockOverride }))
+        }) : fileBatch;
       const id = retryBatch?.id || crypto.randomUUID();
       const storagePath = retryBatch?.storagePath || `${user.id}/${id}.json`;
       if (!retryBatch) {
@@ -552,20 +690,21 @@ function App() {
         // this prevents users from filling the bucket with arbitrary files.
         const { error: metadataError } = await supabase.from("question_batches").insert({
           id, submitted_by: user.id, storage_path: storagePath,
-          title: fileBatch.document.title,
-          source_notes: fileBatch.document.source_notes,
-          question_count: fileBatch.document.questions.length,
+          title: uploaded.document.title,
+          source_notes: uploaded.document.source_notes,
+          question_count: uploaded.document.questions.length,
           rights_confirmed: true
         });
         if (metadataError) throw metadataError;
         setRetryBatch({ id, storagePath });
       }
-      const data = new Blob([fileBatch.compactJSON], { type: "application/json" });
+      const data = new Blob([uploaded.compactJSON], { type: "application/json" });
       const { error: storageError } = await supabase.storage.from(BATCH_BUCKET)
         .upload(storagePath, data, { contentType: "application/json", upsert: false });
       if (storageError) throw new Error(`File upload failed: ${storageError.message}. Click Retry upload to try again.`);
-      setBatchNotice(`Submitted ${fileBatch.document.questions.length} questions for moderator review (batch ${id}).`);
+      setBatchNotice(`Submitted ${uploaded.document.questions.length} questions for moderator review (batch ${id}).`);
       setFileBatch(null);
+      setBatchBlockOverride("");
       setBatchRights(false);
       setRetryBatch(null);
       setBatchRefresh((n) => n + 1);
@@ -592,9 +731,23 @@ function App() {
     } }));
   }
   function startSession(presetIds = null, overrideMode = null) {
-    const pool = presetIds ? presetIds.map((id) => byId.get(id)).filter(Boolean) : available;
-    if (!pool.length) return;
-    const ids = presetIds ? pool.map((q) => q.id) : shuffle(pool).slice(0, Number(questionCount)).map((q) => q.id);
+    let ids;
+    let examLabel;
+    if (presetIds) {
+      const pool = presetIds.map((id) => byId.get(id)).filter(Boolean);
+      ids = pool.map((q) => q.id);
+      examLabel = "Selected questions";
+    } else if (examBuildMode === "mixed") {
+      if (!mixedReady) return; // Do not silently replace a requested subject or topic.
+      ids = selectBalancedIds(mixedPlans);
+      examLabel = `Mixed: ${mixedPlans.map((p) => `${p.requested} ${p.subject}`).join(" + ")}`;
+      if (selectedBlock !== "All blocks") examLabel += ` · ${selectedBlock}`;
+    } else {
+      ids = shuffle(available).slice(0, Number(questionCount)).map((q) => q.id);
+      examLabel = subject === "All subjects" ? "All subjects" : subject;
+      if (selectedBlock !== "All blocks") examLabel += ` · ${selectedBlock}`;
+    }
+    if (!ids.length) return;
     const mode = overrideMode || examMode;
     setExamNavFilter("all");
     setExamToolTab("tools");
@@ -603,7 +756,7 @@ function App() {
     setExamToolMessage("");
     setStore((prev) => ({ ...prev, session: {
       ids, cursor: 0, answers: {}, checked: {}, eliminated: {}, flags: {}, highlights: {},
-      mode, subject: presetIds ? "Selected questions" : subject,
+      mode, subject: examLabel,
       startedAt: Date.now(), durationSeconds: Math.max(90, ids.length * 90)
     } }));
     setClock(Date.now());
@@ -618,12 +771,29 @@ function App() {
     const graded = ids.filter((id) => Number.isInteger(session.answers[id]));
     const right = graded.filter((id) => session.answers[id] === byId.get(id).correct_choice_index).length;
     const now = Date.now();
+    const blockNames = [...new Set(ids.map((id) => byId.get(id)?.block || "Unassigned"))];
     const result = {
-      id: String(now), date: now,
+      id: `${now}-${Math.random().toString(36).slice(2, 8)}`, date: now,
+      block: blockNames.length === 1 ? blockNames[0] : "Mixed blocks",
       label: `${session.subject} · ${session.mode === "tutor" ? "Tutor" : "Timed"}`,
       mode: session.mode, count: ids.length, answered: graded.length, correct: right,
       durationMinutes: Math.max(1, Math.ceil((now - session.startedAt) / 60000)),
-      details: ids.map((id) => ({ id, selected: Number.isInteger(session.answers[id]) ? session.answers[id] : null }))
+      details: ids.map((id) => {
+        const q = byId.get(id);
+        return {
+          id,
+          selected: Number.isInteger(session.answers[id]) ? session.answers[id] : null,
+          // Snapshot lets the student review this attempt if a contributor
+          // later withdraws the question or the bank is reorganized.
+          snapshot: {
+            block: q.block || "Unassigned", subject: q.subject, topic: q.topic,
+            question_text: q.question_text,
+            answer_choices: q.answer_choices,
+            correct_choice_index: q.correct_choice_index,
+            explanation: q.explanation
+          }
+        };
+      })
     };
     setStore((prev) => {
       const nextRecords = { ...prev.records };
@@ -634,15 +804,16 @@ function App() {
         const streak = wasCorrect ? (old.streak || 0) + 1 : 0;
         const days = wasCorrect ? Math.min(30, Math.pow(2, streak)) : 1;
         nextRecords[id] = {
-          ...old, subject: q.subject, topic: q.topic,
+          ...old, block: q.block || "Unassigned", subject: q.subject, topic: q.topic,
           attempts: (old.attempts || 0) + 1,
           right: (old.right || 0) + (wasCorrect ? 1 : 0),
           lastCorrect: wasCorrect, lastAnswered: now, streak,
           dueAt: now + days * 86400000
         };
       });
-      return { ...prev, records: nextRecords, history: [result, ...prev.history].slice(0, 50), session: null };
+      return { ...prev, records: nextRecords, history: compactAttemptHistory([result, ...prev.history]), session: null };
     });
+    setViewedAttemptId(result.id);
     setPage("results");
   }
   const remainingMs = session?.mode === "timed"
@@ -657,7 +828,7 @@ function App() {
   async function importBackup(event) {
     const file = event.target.files?.[0];
     if (!file) return;
-    if (file.size > 1024 * 1024) { setImportMessage("Backup is too large (maximum 1 MB)."); return; }
+    if (file.size > 8 * 1024 * 1024) { setImportMessage("Backup is too large (maximum 8 MB)."); return; }
     try {
       const data = JSON.parse(await file.text());
       if (data.app !== "FreeMedTrain" || data.version !== 1 ||
@@ -666,7 +837,7 @@ function App() {
       }
       if (!window.confirm("Replace progress saved in this browser with the imported backup?")) return;
       setStore((prev) => ({ ...prev, displayName: typeof data.displayName === "string" ? data.displayName.slice(0, 60) : "",
-        records: data.records, history: data.history.slice(0, 50), session: null }));
+        records: data.records, history: compactAttemptHistory(data.history), session: null }));
       setImportMessage("Progress imported into this browser.");
     } catch (error) { setImportMessage(error.message || "Import failed."); }
     finally { event.target.value = ""; }
@@ -690,10 +861,13 @@ function App() {
         <p>Practice clinically relevant questions, review weak areas, and track your preparation—all for free.</p>
         <div className="row" style={{ marginTop: 22 }}>
           <button className="btn" onClick={() => navigate("practice")}>Create a practice exam</button>
+          <button className="btn alt" onClick={() => navigate("blocks")}>Browse by block</button>
+          <button className="btn alt" onClick={() => navigate("attempts")}>Past attempts</button>
           <button className="btn alt" onClick={() => navigate("library")}>Explore question bank</button>
           <button className="btn alt" onClick={() => navigate("contribute")}>Contribute a question file</button>
         </div>
       </section>
+      {localSaveWarning && <div className="error" role="alert" style={{ marginTop: 14 }}>{localSaveWarning}</div>}
       <h2 className="sectionTitle">Your study snapshot</h2>
       <div className="grid4">
         <StatCard label="Approved questions loaded" value={questions.length} />
@@ -708,6 +882,20 @@ function App() {
       {bankError && <div className="error" style={{ marginTop: 16 }}>{bankError}</div>}
       {batchLoadWarning && <div className="notice" style={{ marginTop: 16 }}>{batchLoadWarning}</div>}
       {loadingBank && <p className="muted small">Loading approved questions from Supabase...</p>}
+      <h2 className="sectionTitle">Study by course block</h2>
+      <div className="grid">
+        {blocks.length ? blocks.map((block) => {
+          const count = questions.filter((q) => (q.block || "Unassigned") === block).length;
+          return <div className="panel stack" key={block}>
+            <span className="chip" style={{ justifySelf: "start" }}>{count} approved questions</span>
+            <h3 className="cardTitle">{block}</h3>
+            <p className="cardText">Create a practice exam using questions assigned to this course block.</p>
+            <button className="btn alt" onClick={() => {
+              setSelectedBlock(block); setSubject("All subjects"); setExamBuildMode("quick"); navigate("practice");
+            }}>Practice this block</button>
+          </div>;
+        }) : <div className="panel"><p className="muted">Course blocks will appear when approved questions are loaded.</p></div>}
+      </div>
       <h2 className="sectionTitle">Study by subject</h2>
       <div className="grid">
         {subjectCounts.length ? subjectCounts.map((item) => (
@@ -715,7 +903,7 @@ function App() {
             <span className="chip" style={{ justifySelf: "start" }}>{item.count} questions</span>
             <h3 className="cardTitle">{item.name}</h3>
             <p className="cardText">Practice approved questions in {item.name.toLowerCase()}.</p>
-            <button className="btn alt" onClick={() => { setSubject(item.name); navigate("practice"); }}>Practice subject</button>
+            <button className="btn alt" onClick={() => { setSelectedBlock("All blocks"); setSubject(item.name); setExamBuildMode("quick"); navigate("practice"); }}>Practice subject</button>
           </div>
         )) : <div className="panel"><p className="muted">No approved multiple-choice questions are available yet.</p></div>}
       </div>
@@ -724,36 +912,201 @@ function App() {
       </div>
     </>;
   }
-  function PracticeSetup() {
+  function BlockBrowser() {
+    const groups = blocks.map((block) => {
+      const pool = questions.filter((q) => (q.block || "Unassigned") === block);
+      const groupedSubjects = [...new Set(pool.map((q) => q.subject))].sort();
+      const seen = pool.filter((q) => (records[q.id]?.attempts || 0) > 0).length;
+      const attempts = pool.reduce((sum, q) => sum + (records[q.id]?.attempts || 0), 0);
+      const correct = pool.reduce((sum, q) => sum + (records[q.id]?.right || 0), 0);
+      return { block, pool, groupedSubjects, seen, attempts, correct };
+    }).filter((g) => {
+      const term = blockBrowseSearch.trim().toLowerCase();
+      return !term || g.block.toLowerCase().includes(term) || g.groupedSubjects.some((name) => name.toLowerCase().includes(term)) ||
+        g.pool.some((q) => q.topic.toLowerCase().includes(term));
+    }).sort((a, b) => blockBrowseSort === "questions"
+      ? b.pool.length - a.pool.length || sortBlocks(a.block, b.block)
+      : blockBrowseSort === "accuracy"
+        ? (b.attempts ? b.correct / b.attempts : -1) - (a.attempts ? a.correct / a.attempts : -1) || sortBlocks(a.block, b.block)
+        : sortBlocks(a.block, b.block));
     return <>
-      <div className="spread"><div><h1>Build a practice exam</h1><p className="muted">Configure a session from approved Supabase questions.</p></div><span className="chip green">Signed-in access</span></div>
-      <div className="grid2">
-        <section className="panel stack">
-          <label className="field">Subject
-            <select value={subject} onChange={(e) => setSubject(e.target.value)}>
-              <option>All subjects</option>{subjects.map((name) => <option key={name}>{name}</option>)}
+      <div className="spread"><div><h1>Browse by block</h1><p className="muted">Find approved questions by course block, then explore each subject and topic.</p></div><span className="chip green">{blocks.length} blocks</span></div>
+      <section className="panel stack">
+        <div className="grid2">
+          <label className="field">Find a block or topic
+            <input value={blockBrowseSearch} onChange={(e) => setBlockBrowseSearch(e.target.value)} placeholder="Search blocks, subjects, topics"/>
+          </label>
+          <label className="field">Sort blocks by
+            <select value={blockBrowseSort} onChange={(e) => setBlockBrowseSort(e.target.value)}>
+              <option value="name">Block name / number</option>
+              <option value="questions">Most questions</option>
+              <option value="accuracy">Highest practiced accuracy</option>
             </select>
           </label>
-          <label className="field">Question count
-            <select value={questionCount} onChange={(e) => setQuestionCount(e.target.value)}>
-              {[5, 10, 20, 40].map((n) => <option key={n} value={n}>{n} questions</option>)}
+        </div>
+      </section>
+      <div className="grid" style={{ marginTop: 14 }}>
+        {groups.map(({ block, pool, groupedSubjects, seen, attempts, correct }) => <section className="panel stack" key={block}>
+          <div className="spread"><h2 className="cardTitle">{block}</h2><span className="chip">{pool.length} questions</span></div>
+          <p className="cardText">{groupedSubjects.length} subjects · {seen} practiced · {attempts ? `${percent(correct, attempts)}% accuracy` : "Not practiced yet"}</p>
+          <div className="progress" title={`${seen} / ${pool.length} studied`}><span style={{ width: `${percent(seen, pool.length)}%` }}/></div>
+          <div className="tagRow">{groupedSubjects.map((name) => <span className="chip grey" key={name}>{name}</span>)}</div>
+          <div className="row">
+            <button className="btn sm" onClick={() => { setSelectedBlock(block); setSubject("All subjects"); navigate("practice"); }}>Build exam</button>
+            <button className="btn alt sm" onClick={() => { setLibraryBlock(block); setLibrarySubject("All subjects"); setLibrarySearch(""); setLibrarySort("block"); navigate("library"); }}>View questions</button>
+            <button className="btn alt sm" onClick={() => setExpandedBrowseBlock(expandedBrowseBlock === block ? null : block)}>{expandedBrowseBlock === block ? "Hide topics" : "Show topics"}</button>
+          </div>
+          {expandedBrowseBlock === block && <div className="stack" style={{ borderTop: "1px solid #e6eaf1", paddingTop: 12 }}>
+            {groupedSubjects.map((name) => <div key={name}>
+              <b style={{ fontSize: 13 }}>{name}</b>
+              {[...new Set(pool.filter((q) => q.subject === name).map((q) => q.topic))].sort().map((topic) => <div className="spread" key={topic} style={{ paddingTop: 5 }}>
+                <span className="small muted">{topic} ({pool.filter((q) => q.subject === name && q.topic === topic).length})</span>
+                <button className="btn alt sm" onClick={() => { setLibraryBlock(block); setLibrarySubject(name); setLibrarySearch(topic); navigate("library"); }}>Open</button>
+              </div>)}
+            </div>)}
+          </div>}
+        </section>)}
+        {!groups.length && <section className="panel"><p className="muted">No approved blocks match your search.</p></section>}
+      </div>
+      <p className="footNote">Older questions without a course-block label appear under Unassigned.</p>
+    </>;
+  }
+
+  function PracticeSetup() {
+    function selectAllTopics(name, topics, enabled) {
+      setMixedTopicEnabled((prev) => ({
+        ...prev,
+        ...Object.fromEntries(topics.map(({ topic }) => [subjectTopicKey(name, topic), enabled]))
+      }));
+    }
+    function chooseBlock(block) {
+      setSelectedBlock(block);
+      setSubject("All subjects");
+      // Quotas are local to a course block; don't carry hidden selections into another one.
+      setMixedCounts({});
+      setMixedTopicEnabled({});
+    }
+    return <>
+      <div className="spread">
+        <div><h1>Build a practice exam</h1><p className="muted">Choose course blocks, include specific topics, or specify an exact subject mix.</p></div>
+        <span className="chip green">Approved Supabase questions only</span>
+      </div>
+      <section className="panel stack">
+        <div className="grid2">
+          <label className="field">Course block
+            <select value={selectedBlock} onChange={(e) => chooseBlock(e.target.value)}>
+              <option value="All blocks">All blocks</option>
+              {blocks.map((block) => <option key={block} value={block}>{block}</option>)}
             </select>
           </label>
-          <label className="field">Mode
+          <label className="field">Exam mode
             <select value={examMode} onChange={(e) => setExamMode(e.target.value)}>
               <option value="tutor">Tutor — explanations after checking answers</option>
-              <option value="timed">Timed — explanations at the end</option>
+              <option value="timed">Timed — explanations after exam submission</option>
             </select>
           </label>
-          <p className="muted small">{available.length} approved question{available.length === 1 ? "" : "s"} available for this selection. If fewer questions are available than requested, your session will use the available questions.</p>
-          <button className="btn full" disabled={!available.length || loadingBank} onClick={() => startSession()}>Start exam</button>
+        </div>
+        <div className="row" role="group" aria-label="Exam builder type">
+          <button type="button" className={`btn ${examBuildMode === "quick" ? "" : "alt"}`} onClick={() => setExamBuildMode("quick")}>Quick exam</button>
+          <button type="button" className={`btn ${examBuildMode === "mixed" ? "" : "alt"}`} onClick={() => setExamBuildMode("mixed")}>Custom mixed exam</button>
+        </div>
+      </section>
+      <div className="grid2" style={{ marginTop: 14, alignItems: "start" }}>
+        <section className="panel stack">
+          {examBuildMode === "quick" ? <>
+            <h2 className="cardTitle">Quick practice</h2>
+            <label className="field">Subject
+              <select value={subject} onChange={(e) => setSubject(e.target.value)}>
+                <option value="All subjects">All subjects</option>
+                {scopedSubjects.map((name) => <option key={name} value={name}>{name}</option>)}
+              </select>
+            </label>
+            <label className="field">Question count
+              <select value={questionCount} onChange={(e) => setQuestionCount(e.target.value)}>
+                {[5, 10, 20, 40].map((n) => <option key={n} value={n}>{n} questions</option>)}
+              </select>
+            </label>
+            <p className="muted small">{available.length} approved question{available.length === 1 ? "" : "s"} match your block and subject. If fewer than requested are available, a quick exam uses those available.</p>
+            <button className="btn full" disabled={!available.length || loadingBank} onClick={() => startSession()}>Start quick exam</button>
+          </> : <>
+            <h2 className="cardTitle">Build a balanced mixed exam</h2>
+            <p className="cardText">Check subjects and the topics you want. Enter the exact number of questions from each subject, such as <b>6 Anatomy + 5 Pathology</b>. Topic selections limit where those questions can come from.</p>
+            {!mixSubjectStats.length && <div className="notice">No approved questions match this course block. Try All blocks or another block.</div>}
+            {mixSubjectStats.map(({ subject: name, topics }) => {
+              const enabled = Object.prototype.hasOwnProperty.call(mixedCounts, name);
+              const plan = mixedPlans.find((p) => p.subject === name);
+              const total = topics.reduce((sum, entry) => sum + entry.count, 0);
+              return <div key={name} className="mixSubject stack">
+                <div className="spread">
+                  <label className="row" style={{ fontSize: 14, flex: 1, cursor: "pointer" }}>
+                    <input type="checkbox" checked={enabled} onChange={(e) => {
+                      const check = e.target.checked;
+                      setMixedCounts((prev) => {
+                        const next = { ...prev };
+                        if (check) next[name] = String(Math.min(5, total));
+                        else delete next[name];
+                        return next;
+                      });
+                    }}/>
+                    <strong>{name}</strong>
+                    <span className="muted small">{total} approved</span>
+                  </label>
+                  {enabled && <label className="field mixQuota">Questions
+                    <input type="number" min="1" max="100" step="1" inputMode="numeric"
+                      aria-label={`${name} question count`}
+                      value={mixedCounts[name]}
+                      onChange={(e) => setMixedCounts((prev) => ({ ...prev, [name]: e.target.value }))}/>
+                  </label>}
+                </div>
+                {enabled && <>
+                  <div className="spread">
+                    <b className="small muted">Included topics</b>
+                    <div className="row" style={{ gap: 6 }}>
+                      <button type="button" className="btn alt sm" onClick={() => selectAllTopics(name, topics, true)}>All</button>
+                      <button type="button" className="btn alt sm" onClick={() => selectAllTopics(name, topics, false)}>None</button>
+                    </div>
+                  </div>
+                  <div className="mixTopics">
+                    {topics.map(({ topic, count }) => {
+                      const key = subjectTopicKey(name, topic);
+                      return <label className="mixTopic" key={key}>
+                        <input type="checkbox" checked={mixedTopicEnabled[key] !== false}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setMixedTopicEnabled((prev) => ({ ...prev, [key]: checked }));
+                          }}/>
+                        <span>{topic}</span><span className="mixTopicCount">{count}</span>
+                      </label>;
+                    })}
+                  </div>
+                  <div className={plan && (!plan.validCount || plan.pool.length < plan.requested) ? "error" : "notice"}>
+                    {plan?.pool.length || 0} approved questions match your checked topics. {plan?.validCount ? `Requested: ${plan.requested}.` : "Enter a whole-number quota from 1 to 100."}
+                    {plan?.validCount && plan.requested > plan.pool.length ? " Reduce the quota or include more topics." : ""}
+                  </div>
+                </>}
+              </div>;
+            })}
+            <div className="notice">
+              <b>{mixedTotal} questions planned</b>
+              {mixedPlans.length ? <div className="tagRow" style={{ marginTop: 8 }}>
+                {mixedPlans.map((p) => <span key={p.subject} className="chip">{p.subject}: {p.validCount ? p.requested : "invalid"}/{p.pool.length} available</span>)}
+              </div> : <p className="small" style={{ marginBottom: 0 }}>Check at least one subject to build your exam.</p>}
+              <p className="small" style={{ marginBottom: 0 }}>Exact quotas are enforced. Maximum 100 per subject and 200 total; questions are never silently replaced with another subject.</p>
+              {mixedTotal > 200 && <p className="error">Reduce your total to 200 questions or fewer.</p>}
+            </div>
+            <button className="btn full" disabled={!mixedReady || loadingBank} onClick={() => startSession()}>
+              Start {mixedReady ? `${mixedTotal}-question` : "custom"} mixed exam
+            </button>
+          </>}
         </section>
         <section className="panel stack">
           <h2 className="cardTitle">How practice works</h2>
-          <p className="cardText"><b>Tutor mode:</b> Get explanations after checking each answer. Flag questions and add notes.</p>
-          <p className="cardText"><b>Timed mode:</b> Answer without feedback until the exam ends. The timer uses 90 seconds per question.</p>
-          <p className="cardText"><b>Progress:</b> Completed results are saved locally on this device.</p>
-          <div className="notice">{dueCount} question{dueCount === 1 ? " is" : "s are"} due for review, based on your prior answers.</div>
+          <p className="cardText"><b>Quick exam:</b> Select any block or subject, and start a random practice set.</p>
+          <p className="cardText"><b>Custom mixed exam:</b> Include topics with checkboxes and set the precise number of questions from each subject. Questions are drawn only from checked topics.</p>
+          <p className="cardText"><b>Tutor mode:</b> Get explanations after checking each answer, with flags and personal notes.</p>
+          <p className="cardText"><b>Timed mode:</b> Submit at the end for feedback. The timer allocates 90 seconds per question.</p>
+          <p className="cardText"><b>Privacy:</b> Your exam results, notes and progress remain in this browser; the shared questions come from Supabase.</p>
+          <div className="notice">{dueCount} question{dueCount === 1 ? " is" : "s are"} due for review.</div>
           {session && <button className="btn alt" onClick={() => navigate("exam")}>Resume unfinished session</button>}
         </section>
       </div>
@@ -874,7 +1227,7 @@ function App() {
         <section className="examQuestionPane">
           <div className="examQuestionBody">
             <div className="examQuestionMeta">
-              <div><div className="examQuestionLabel">Question {session.cursor + 1} of {session.ids.length}</div><div className="examTopicLabel">{q.subject} · {q.topic}</div></div>
+              <div><div className="examQuestionLabel">Question {session.cursor + 1} of {session.ids.length}</div><div className="examTopicLabel">{q.block || "Unassigned"} · {q.subject} · {q.topic}</div></div>
               <button className={`examFlagButton ${records[q.id]?.flagged ? "on" : ""}`} type="button" aria-pressed={!!records[q.id]?.flagged} onClick={() => editRecord(q.id, { flagged: !records[q.id]?.flagged })}>{records[q.id]?.flagged ? "⚑ Flagged" : "⚐ Flag question"}</button>
             </div>
             <p className="examStem" style={{ fontSize: examTextSize }} ref={examStemRef}>{renderMarkedStem(q.question_text, marked)}</p>
@@ -967,48 +1320,90 @@ function App() {
     </div>;
   }
   function Results() {
-    const result = history[0];
-    if (!result) return <div className="panel">No completed exam yet.</div>;
+    const result = history.find((h) => h.id === viewedAttemptId) || history[0];
+    if (!result) return <div className="panel">No completed exam yet. <button className="btn alt" onClick={() => navigate("attempts")}>Past attempts</button></div>;
     const missed = (result.details || []).filter((entry) => {
-      const q = byId.get(entry.id);
-      return q && entry.selected !== q.correct_choice_index;
+      const q = entry.snapshot || byId.get(entry.id);
+      return q && entry.selected !== q.correct_choice_index && byId.has(entry.id);
     }).map((entry) => entry.id);
     return <>
       <section className="panel" style={{ textAlign: "center" }}>
-        <div className="eyebrow">EXAM RESULTS</div>
+        <div className="eyebrow">SAVED EXAM REVIEW</div>
         <h1 style={{ margin: 0 }}>{result.label}</h1>
         <div className="bigScore">{percent(result.correct, result.count)}%</div>
-        <p className="muted">{result.correct} of {result.count} correct · {result.answered} answered · {result.durationMinutes} min</p>
+        <p className="muted">{new Date(result.date).toLocaleString()} · {result.correct} of {result.count} correct · {result.answered} answered · {result.durationMinutes} min</p>
         <div className="row" style={{ justifyContent: "center" }}>
-          <button className="btn" disabled={!missed.length} onClick={() => startSession(missed, "tutor")}>Review mistakes</button>
+          <button className="btn" disabled={!missed.length} onClick={() => startSession(missed, "tutor")}>Practice missed questions again</button>
+          <button className="btn alt" onClick={() => navigate("attempts")}>All past attempts</button>
           <button className="btn alt" onClick={() => navigate("dashboard")}>Dashboard</button>
         </div>
       </section>
-      <h2 className="sectionTitle">Answer review</h2>
+      <h2 className="sectionTitle">Question-by-question review</h2>
+      <p className="muted small">Completed answers and explanations are saved in this browser. Recent reviews include a question snapshot even if the shared bank changes.</p>
       <div className="stack">{(result.details || []).map((entry, i) => {
-        const q = byId.get(entry.id);
-        if (!q) return <div className="panel" key={entry.id}>Question {i + 1} is no longer available in the approved bank.</div>;
+        const q = entry.snapshot || byId.get(entry.id);
+        if (!q) return <div className="panel" key={`${entry.id}-${i}`}>Question {i + 1} is no longer available. Older attempts may have scores without a retained question snapshot.</div>;
         const correct = entry.selected === q.correct_choice_index;
-        return <div className="panel" key={entry.id}>
-          <div className="spread"><span className="chip">{i + 1} · {q.subject} · {q.topic}</span><b style={{ color: correct ? "#15805e" : "#b83f4a" }}>{correct ? "✓ Correct" : entry.selected === null ? "— Unanswered" : "✕ Incorrect"}</b></div>
-          <h3 style={{ fontSize: 15 }}>{q.question_text}</h3>
-          <p className="small">Your answer: {entry.selected === null ? "Unanswered" : q.answer_choices[entry.selected] || "Unavailable"}</p>
-          <p className="small"><b>Correct:</b> {q.answer_choices[q.correct_choice_index]}</p>
-          <p className="cardText">{q.explanation}</p>
+        const answerChoices = Array.isArray(q.answer_choices) ? q.answer_choices : [];
+        return <div className="panel" key={`${entry.id}-${i}`}>
+          <div className="spread"><span className="chip">{i + 1} · {q.block || "Unassigned"} · {q.subject} · {q.topic}</span><b style={{ color: correct ? "#15805e" : "#b83f4a" }}>{correct ? "✓ Correct" : entry.selected === null ? "— Unanswered" : "✕ Incorrect"}</b></div>
+          <h3 style={{ fontSize: 16, lineHeight: 1.55 }}>{q.question_text}</h3>
+          <div className="stack" style={{ gap: 7 }}>{answerChoices.map((choice, idx) => <div key={idx} style={{ border: "1px solid #e4eaf4", borderRadius: 8, padding: "9px 12px", background: idx === q.correct_choice_index ? "#e6f7ee" : idx === entry.selected && !correct ? "#fff0f0" : "#fff" }}>
+            <b>{String.fromCharCode(65 + idx)}.</b> {choice} {idx === q.correct_choice_index && <b style={{ color: "#197451" }}> · Correct answer</b>}{idx === entry.selected && <span className="small muted"> · Your selection</span>}
+          </div>)}</div>
+          <p className="cardText" style={{ marginTop: 12 }}><b>Explanation:</b> {q.explanation}</p>
         </div>;
       })}</div>
     </>;
   }
+  function PastAttempts() {
+    const visible = history.filter((exam) => attemptFilter === "All blocks" ||
+      exam.block === attemptFilter || (attemptFilter === "Mixed blocks" && !exam.block));
+    const savedBlocks = [...new Set(history.map((exam) => exam.block || "Mixed blocks"))].sort(sortBlocks);
+    return <>
+      <div className="spread"><div><h1>Past attempts</h1><p className="muted">Review completed exams, your selected answers, and the explanations saved in this browser.</p></div><span className="chip green">{history.length} exams saved</span></div>
+      <section className="panel stack">
+        <div className="spread">
+          <label className="field" style={{ minWidth: 200 }}>Filter by block
+            <select value={attemptFilter} onChange={(e) => setAttemptFilter(e.target.value)}><option>All blocks</option>{savedBlocks.map((block) => <option key={block} value={block}>{block}</option>)}</select>
+          </label>
+          <button className="btn alt" onClick={exportBackup}>Export history backup</button>
+        </div>
+        {visible.length ? visible.map((exam) => <div className="listItem" key={exam.id}>
+          <div style={{ flex: 1 }}>
+            <b>{exam.label}</b>
+            <div className="small muted" style={{ marginTop: 5 }}>{new Date(exam.date).toLocaleString()} · {exam.block || "Mixed blocks"} · {exam.mode === "timed" ? "Timed" : "Tutor"}</div>
+            <div className="tagRow" style={{ marginTop: 9 }}><span className="chip">{exam.count} questions</span><span className="chip grey">{exam.answered} answered</span><span className="chip green">{exam.correct}/{exam.count} correct · {percent(exam.correct, exam.count)}%</span></div>
+          </div>
+          <button className="btn sm" onClick={() => openSavedAttempt(exam.id)}>Review answers</button>
+        </div>) : <p className="muted">{history.length ? "No saved attempts in that block." : "No completed exams yet. Finish a practice exam to save your first attempt."}</p>}
+      </section>
+      <p className="footNote">Stored separately for each signed-in account on this browser. The most recent {MAX_DETAILED_REVIEWS} exams retain question snapshots; up to {MAX_SAVED_EXAMS} exam summaries are kept. Older reviews may require the question to remain in Supabase. Export a backup before clearing browser data or switching devices.</p>
+    </>;
+  }
   function Library() {
     return <>
-      <div className="spread"><div><h1>Question bank</h1><p className="muted">Browse approved database questions and moderator-approved JSON batches loaded from Supabase.</p></div><span className="chip">{filteredLibrary.length} matches</span></div>
+      <div className="spread"><div><h1>Question bank</h1><p className="muted">Browse approved database questions and moderator-approved JSON batches loaded from Supabase. Filter by block and subject.</p></div><span className="chip">{filteredLibrary.length} matches</span></div>
       <section className="panel stack">
-        <div className="grid2">
-          <input className="search" aria-label="Search questions" placeholder="Search questions, topics, or subjects" value={librarySearch} onChange={(e) => { setLibrarySearch(e.target.value); setLibraryLimit(30); }} />
-          <select className="search" aria-label="Subject" value={librarySubject} onChange={(e) => { setLibrarySubject(e.target.value); setLibraryLimit(30); }}><option>All subjects</option>{subjects.map((s) => <option key={s}>{s}</option>)}</select>
+        <div className="grid">
+          <input className="search" aria-label="Search questions" placeholder="Search block, question, topic, or subject" value={librarySearch} onChange={(e) => { setLibrarySearch(e.target.value); setLibraryLimit(30); }} />
+          <select className="search" aria-label="Course block" value={libraryBlock} onChange={(e) => { setLibraryBlock(e.target.value); setLibraryLimit(30); }}>
+            <option value="All blocks">All blocks</option>{blocks.map((block) => <option key={block} value={block}>{block}</option>)}
+          </select>
+          <select className="search" aria-label="Subject" value={librarySubject} onChange={(e) => { setLibrarySubject(e.target.value); setLibraryLimit(30); }}>
+            <option value="All subjects">All subjects</option>{subjects.map((name) => <option key={name} value={name}>{name}</option>)}
+          </select>
         </div>
+        <label className="field" style={{ maxWidth: 290 }}>Sort questions by
+          <select value={librarySort} onChange={(e) => { setLibrarySort(e.target.value); setLibraryLimit(30); }}>
+            <option value="block">Course block → subject → topic</option>
+            <option value="subject">Subject → course block</option>
+            <option value="topic">Topic A–Z</option>
+            <option value="newest">Newest approved first</option>
+          </select>
+        </label>
         {filteredLibrary.slice(0, libraryLimit).map((q) => <div className="listItem" key={q.id}>
-          <div style={{ flex: 1 }}><div className="small muted">{q.subject} · {q.topic} {records[q.id]?.lastCorrect === false && " · Previously missed"}</div><p><b>{q.question_text}</b></p></div>
+          <div style={{ flex: 1 }}><div className="small muted">{q.block || "Unassigned"} · {q.subject} · {q.topic} {records[q.id]?.lastCorrect === false && " · Previously missed"}</div><p><b>{q.question_text}</b></p></div>
           <button className="btn alt sm" onClick={() => startSession([q.id], "tutor")}>Practice</button>
         </div>)}
         {!filteredLibrary.length && <p className="muted">No matching approved questions.</p>}
@@ -1017,12 +1412,11 @@ function App() {
       </section>
     </>;
   }
-
   function Contribute() {
     return <>
       <div className="spread">
         <div><h1>Contribute a question file</h1>
-          <p className="muted">Make questions in your own ChatGPT Project, then upload one small JSON file for review.</p>
+          <p className="muted">Make original medical questions in your own ChatGPT Project, label them by course block, then upload one small JSON file for review.</p>
         </div>
         <span className="chip green">No FreeMedTrain AI charges</span>
       </div>
@@ -1030,12 +1424,12 @@ function App() {
         <section className="panel stack">
           <span className="chip">1. Prepare</span>
           <h2 className="cardTitle">Your ChatGPT Project</h2>
-          <p className="cardText">Add only course materials you may use. Never upload exam recalls, confidential questions, patient information, or unauthorized textbooks.</p>
+          <p className="cardText">Use only materials you are allowed to consult. Create original questions instead of copying or closely paraphrasing class exams, commercial question banks, or confidential assessments.</p>
         </section>
         <section className="panel stack">
           <span className="chip">2. Generate</span>
           <h2 className="cardTitle">Copy the prompt</h2>
-          <p className="cardText">Paste our standard prompt into your Project and ask ChatGPT to produce a downloadable JSON question file.</p>
+          <p className="cardText">The prompt requires a block, subject and topic for each question, plus originality, medical accuracy and source checks. Download the resulting JSON.</p>
           <button className="btn alt" onClick={copyPrompt}>Copy ChatGPT question prompt</button>
         </section>
         <section className="panel stack">
@@ -1044,6 +1438,12 @@ function App() {
           <p className="cardText">We save a single small file and a lightweight database record. A moderator reviews the full batch before anyone can practice it.</p>
         </section>
       </div>
+      <section className="panel stack" style={{ marginTop: 16 }}>
+        <h2 className="cardTitle">Contribution and copyright requirements</h2>
+        <p className="cardText"><b>Original medical concepts are welcome; copied assessment questions are not.</b> Don't submit actual classroom tests, instructor-authored practice questions, copyrighted textbook questions, commercial question-bank items, recalled board questions, confidential examination material, or patient-identifying data. Do not closely rewrite someone else's question to get around this rule.</p>
+        <p className="cardText">Student-written and AI-assisted questions must be independently worded, checked for medical accuracy, and based only on permitted material. You must have the right to distribute the submitted questions and comply with your school's policies. Approval is not automatic; moderators may reject or remove submissions.</p>
+        <p className="cardText"><b>Block organization:</b> Label each question with its course block, subject and topic (for example: Block 3 → Anatomy → Abdominal Wall). Older files with no block appear as "Unassigned".</p>
+      </section>
       <section className="panel stack" style={{ marginTop: 16 }}>
         <div className="spread">
           <h2 className="cardTitle">Submit your question batch</h2>
@@ -1055,13 +1455,21 @@ function App() {
         {fileBatch && <div className="notice">
           <b>{fileBatch.document.title}</b> · {fileBatch.document.questions.length} questions · {Math.round(fileBatch.sizeBytes / 1024)} KB
           <div className="tagRow" style={{ marginTop: 9 }}>
+            {[...new Set(fileBatch.document.questions.map((q) => q.block || "Unassigned"))].sort(sortBlocks)
+              .map((name) => <span className="chip green" key={name}>{name}</span>)}
             {Object.entries(fileBatch.counts).map(([name, count]) => <span className="chip" key={name}>{name}: {count}</span>)}
           </div>
           <p style={{ marginBottom: 0 }} className="small">Review the questions in ChatGPT before uploading. A successful format check does not verify medical accuracy.</p>
         </div>}
-        <label className="row" style={{ fontSize: 13 }}>
+        <label className="field">Optional block override (applies to every question in this upload)
+          <input type="text" maxLength={80} value={batchBlockOverride} disabled={!fileBatch || batchBusy}
+            onChange={(e) => { setBatchBlockOverride(e.target.value); setBatchRights(false); }}
+            placeholder="e.g. Block 3 — leave blank to use the JSON labels"/>
+        </label>
+        <p className="muted small">Use this only when every question belongs to the same block. Leave it empty if your file contains multiple blocks.</p>
+        <label className="row" style={{ fontSize: 13, alignItems: "flex-start" }}>
           <input type="checkbox" checked={batchRights} disabled={!fileBatch || batchBusy} onChange={(e) => setBatchRights(e.target.checked)}/>
-          <span>I have permission to contribute this original content, and it includes no confidential exam items or identifiable patient data.</span>
+          <span>I confirm I am permitted to contribute and distribute these independently written questions, including any AI-assisted content; they are medically reviewed, do not reproduce or closely paraphrase protected assessment content, and contain no confidential exam items or patient-identifying data.</span>
         </label>
         <div className="row">
           <button className="btn" disabled={!fileBatch || !batchRights || batchBusy} onClick={submitQuestionBatch}>
@@ -1105,9 +1513,28 @@ function App() {
         <section className="panel"><h2 className="cardTitle">Subject coverage</h2>{grouped.map((g) => <div className="meterRow" key={g.name}><span>{g.name}</span><div className="progress"><span style={{ width: `${percent(g.seen,g.total)}%` }} /></div><b>{g.seen}/{g.total}</b></div>)}{!grouped.length && <p className="muted small">No questions loaded.</p>}</section>
         <section className="panel"><h2 className="cardTitle">Accuracy by subject</h2>{grouped.map((g) => <div className="meterRow" key={g.name}><span>{g.name}</span><div className="progress"><span style={{ width: `${percent(g.right,g.attempts)}%`, background: "#299b7a" }} /></div><b>{g.attempts ? percent(g.right, g.attempts) + "%" : "—"}</b></div>)}{!grouped.length && <p className="muted small">Complete a session to see analytics.</p>}</section>
       </div>
-      <h2 className="sectionTitle">Recent exams</h2>
+      <h2 className="sectionTitle">Progress by course block</h2>
+      <section className="panel">
+        {blocks.map((name) => {
+          const group = questions.filter((q) => (q.block || "Unassigned") === name);
+          const stats = group.map((q) => records[q.id] || {});
+          const seen = stats.filter((r) => r.attempts > 0).length;
+          const attempts = stats.reduce((sum, r) => sum + (r.attempts || 0), 0);
+          const right = stats.reduce((sum, r) => sum + (r.right || 0), 0);
+          return <div className="meterRow" key={name}>
+            <span>{name}</span>
+            <div className="progress" title={`${seen} of ${group.length} questions practiced`}>
+              <span style={{ width: `${percent(seen, group.length)}%` }}/>
+            </div>
+            <b>{attempts ? `${percent(right, attempts)}%` : "—"}</b>
+          </div>;
+        })}
+        {!blocks.length && <p className="muted small">Course-block progress will appear when questions are available.</p>}
+        <p className="muted small">Bars show question coverage; percentages on the right show answer accuracy.</p>
+      </section>
+      <div className="spread"><h2 className="sectionTitle">Recent exams</h2><button className="btn alt" onClick={() => navigate("attempts")}>All past attempts</button></div>
       <section className="panel" style={{ overflowX: "auto" }}>
-        {history.length ? <table className="table"><thead><tr><th>Date</th><th>Session</th><th>Score</th><th>Questions</th></tr></thead><tbody>{history.map((h) => <tr key={h.id}><td>{dateLabel(h.date)}</td><td>{h.label}</td><td><b>{percent(h.correct, h.count)}%</b></td><td>{h.count}</td></tr>)}</tbody></table> : <p className="muted">No completed exams yet.</p>}
+        {history.length ? <table className="table"><thead><tr><th>Date</th><th>Session</th><th>Score</th><th>Questions</th><th>Review</th></tr></thead><tbody>{history.slice(0, 10).map((h) => <tr key={h.id}><td>{dateLabel(h.date)}</td><td>{h.label}</td><td><b>{percent(h.correct, h.count)}%</b></td><td>{h.count}</td><td><button className="btn alt sm" onClick={() => openSavedAttempt(h.id)}>Open</button></td></tr>)}</tbody></table> : <p className="muted">No completed exams yet.</p>}
       </section>
     </>;
   }
@@ -1124,7 +1551,7 @@ function App() {
         </section>
         <section className="panel stack">
           <h2 className="cardTitle">Export progress</h2>
-          <p className="cardText">Download scores, history, personal notes, flags, and unfinished exams. No question bank data is included.</p>
+          <p className="cardText">Download scores, saved exam attempts with their recent question snapshots, personal notes, flags, and unfinished exams. This includes only questions captured in your attempts, not the full question bank.</p>
           <button className="btn" onClick={exportBackup}>Download JSON backup</button>
         </section>
         <section className="panel stack">
@@ -1145,7 +1572,8 @@ function App() {
             }
           }}>Reset local study progress</button>
         </div>
-        <p className="footNote">Your account and approved questions remain in Supabase. Progress is not synchronized between devices; export backups before switching browsers or clearing browser storage.</p>
+        <p className="footNote">Your account and approved questions remain in Supabase. Detailed reviews and scores are stored only in this browser; export backups before switching devices or clearing browser storage.</p>
+        {localSaveWarning && <p className="error" role="alert">{localSaveWarning}</p>}
       </section>
     </>;
   }
@@ -1154,7 +1582,7 @@ function App() {
     {!(page === "exam" && session) && <header className="top">
       <div className="brand"><span className="brandIcon">✳</span>FreeMedTrain</div>
       {user && <><nav className="nav" aria-label="Main navigation">
-        {[ ["dashboard","Dashboard"], ["practice","Practice"], ["library","Question Bank"], ["contribute","Contribute"], ["progress","Progress"], ["backup","Backup"] ].map(([key,label]) => <button key={key} className={page === key ? "active" : ""} onClick={() => navigate(key)}>{label}</button>)}
+        {[ ["dashboard","Dashboard"], ["practice","Practice"], ["blocks","By Block"], ["library","Question Bank"], ["attempts","Past Attempts"], ["contribute","Contribute"], ["progress","Progress"], ["backup","Backup"] ].map(([key,label]) => <button key={key} className={page === key ? "active" : ""} onClick={() => navigate(key)}>{label}</button>)}
       </nav><span className="userChip">{displayName}</span></>}
     </header>}
     {checking ? <section className="panel">Checking your session...</section> : !user ? <>
@@ -1181,6 +1609,8 @@ function App() {
       </div>}
       {page === "dashboard" && Dashboard()}
       {page === "practice" && PracticeSetup()}
+      {page === "blocks" && BlockBrowser()}
+      {page === "attempts" && PastAttempts()}
       {page === "exam" && Exam()}
       {page === "results" && Results()}
       {page === "library" && Library()}
